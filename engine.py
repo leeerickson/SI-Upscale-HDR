@@ -696,3 +696,96 @@ def fmt_size(b: float) -> str:
             return f"{b:.0f} {unit}" if unit in ("B", "KB") else f"{b:.1f} {unit}"
         b /= 1024
     return f"{b:.2f} TB"
+
+
+# --------------------------------------------------------------------------
+# Audio analysis for the Surround view
+# --------------------------------------------------------------------------
+ANALYSIS_MODES = ["Original", "Stereo", "5.1", "5.1 Hall"]
+LAYOUT_51 = ["L", "R", "C", "LFE", "Ls", "Rs"]
+ANALYSIS_STEP = 0.25   # seconds per level reading
+
+
+def analysis_labels(info: MediaInfo, mode: str) -> list[str]:
+    if mode in ("5.1", "5.1 Hall") and info.channels <= 2:
+        return list(LAYOUT_51)
+    n = info.channels or 2
+    if n == 1:
+        return ["M"]
+    if n == 2:
+        return ["L", "R"]
+    if n == 6:
+        return list(LAYOUT_51)
+    if n == 8:
+        return LAYOUT_51 + ["Lb", "Rb"]
+    return [f"Ch{i + 1}" for i in range(n)]
+
+
+def analysis_excerpt(info: MediaInfo, length: float = 20.0) -> tuple[float, float]:
+    d = info.duration or length
+    if d <= length:
+        return 0.0, d
+    return max(0.0, min(d * 0.3, d - length)), length
+
+
+def analysis_command(ffmpeg: str, info: MediaInfo, s: Settings, mode: str, out_txt: str) -> list[str]:
+    """Run the excerpt through one mode's audio chain and log per-channel RMS/peak every 250 ms,
+    then EBU R128 loudness.  'Original' is the untouched source; the others include the
+    current noise reduction and loudness settings."""
+    start, dur = analysis_excerpt(info)
+    if mode == "Original":
+        chain = None
+    else:
+        s2 = Settings.from_dict({**s.to_dict(), "surround": mode if mode != "Stereo" else "Stereo"})
+        chain = audio_filter(info, s2, None)
+    n = int(48000 * ANALYSIS_STEP)
+    tail = (f"aresample=48000,asetnsamples=n={n}:p=0,"
+            f"astats=metadata=1:reset=1:measure_perchannel=RMS_level+Peak_level:measure_overall=none,"
+            f"ametadata=mode=print:file={out_txt},ebur128=peak=true")
+    af = (chain + "," if chain else "") + tail
+    return [ffmpeg, "-hide_banner", "-nostdin", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}",
+            "-i", info.path, "-map", "0:a:0", "-vn", "-sn", "-dn", "-af", af, "-f", "null", "-"]
+
+
+def parse_levels(path: str) -> dict:
+    """ametadata print file -> {'rms': [[dB per channel] per step], 'peak': [...]}"""
+    rms, peak, cur_r, cur_p = [], [], {}, {}
+
+    def flush():
+        if cur_r:
+            n = max(cur_r)
+            rms.append([cur_r.get(i, -120.0) for i in range(1, n + 1)])
+            peak.append([cur_p.get(i, -120.0) for i in range(1, n + 1)])
+
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("frame:"):
+                flush()
+                cur_r, cur_p = {}, {}
+            elif line.startswith("lavfi.astats."):
+                key, _, val = line.strip().partition("=")
+                parts = key.split(".")
+                try:
+                    ch = int(parts[2])
+                    v = float(val)
+                except (ValueError, IndexError):
+                    continue
+                if v != v or v < -120:          # nan / -inf (silence)
+                    v = -120.0
+                (cur_r if parts[3] == "RMS_level" else cur_p)[ch] = v
+    flush()
+    return {"rms": rms, "peak": peak}
+
+
+def parse_ebur128(stderr_text: str) -> dict:
+    out = {}
+    m = re.findall(r"I:\s+(-?[\d.]+|-inf) LUFS", stderr_text)
+    if m:
+        out["I"] = float(m[-1]) if m[-1] != "-inf" else -70.0
+    m = re.findall(r"Peak:\s+(-?[\d.]+|-inf) dBFS", stderr_text)
+    if m:
+        out["TP"] = float(m[-1]) if m[-1] != "-inf" else -70.0
+    m = re.findall(r"LRA:\s+([\d.]+) LU", stderr_text)
+    if m:
+        out["LRA"] = float(m[-1])
+    return out

@@ -12,7 +12,7 @@ Batch-upscale a folder of SDR video to 4K and convert it to HDR10 for YouTube, w
 2. **Where to save**: defaults to `<source>\SI_4K_HDR`.
 3. **Pick your HDR look**: one of the 6 bundled LUTs, or **+ Add LUT** for your own SDR→PQ `.cube`.
    You can also drop extra `.cube` files into a `luts` folder next to the EXE.
-4. Pick a preset (or adjust knobs) and press **START QUEUE**.
+4. Pick a preset, or fine-tune the **VIDEO** and **AUDIO** sections, and press **START QUEUE**.
 
 ## Pipeline (per file)
 `fps → colour tag (BT.709/601) → hqdn3d denoise → scale to target in 16-bit RGB (Lanczos / Spline / libplacebo EWA)
@@ -29,6 +29,16 @@ Audio is processed in this order: noise reduction → surround upmix → loudnes
   Both output AAC 5.1 at 512 kb/s or more. Sources that are already multichannel aren't upmixed again.
 - **Loudness:** two-pass EBU R128 `loudnorm`. Pass 1 measures, pass 2 applies a linear gain with true-peak limiting.
   Targets: -14 LUFS (YouTube), -16 (web / podcast), -23 (broadcast).
+
+### Surround view
+The **Surround** tab (or **See it ›** in the AUDIO section) shows what each mode does to the selected file's audio.
+It analyses a 20-second excerpt with your current noise and loudness settings, then shows:
+- a top-down room with the 5.1 speakers lit by their level, replayed over time (click the room to pause),
+- per-channel meters with now / average / peak levels,
+- a channel-by-time heat map (click it to jump),
+- centre, surround and LFE levels relative to the front pair, plus loudness before and after.
+
+Switch between **Original**, **Stereo**, **5.1** and **5.1 Hall** to compare them. Results are cached per file and settings.
 
 ## Updates
 The **Updates** button (and a check at startup, which you can turn off) looks at:

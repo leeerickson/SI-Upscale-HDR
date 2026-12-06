@@ -29,9 +29,22 @@ from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, 
 
 import engine as E
 import updater as U
+from silicense import LicenseManager
+from silicense_qt import LicenseDialog, enforce
 
 APP_NAME = "SI Upscale HDR"
-VERSION = "v1.2"
+VERSION = "v1.3"
+
+# --------------------------------------------------------------------------
+# Registration  (codes come from the SI License Manager WordPress plugin)
+# --------------------------------------------------------------------------
+LICENSE_PUBLIC_KEY = "pykv7cskvuXL+h5LPhW7qTA3LsrAYeHb1vqfzLSQZRU="
+LICENSE_SERVER = ""     # your WordPress address, e.g. "https://example.com/" — turns on online checks,
+                        # "Request a code…" and "Lost your code?"
+LICENSE_BUY_URL = ""    # page where people buy a license; shows a "Buy a license" button when set
+LIC = LicenseManager("si-upscale-hdr", LICENSE_PUBLIC_KEY, vendor="StreamingIdiot",
+                     server_url=LICENSE_SERVER, buy_url=LICENSE_BUY_URL, trial_days=30,
+                     tiers={1: "Standard", 2: "Pro"})
 
 # --------------------------------------------------------------------------
 # Theme  (sampled from the SI VST plugin UIs)
@@ -1077,6 +1090,466 @@ def keep_awake(on: bool):
 
 
 # --------------------------------------------------------------------------
+# Control sections
+# --------------------------------------------------------------------------
+class Section(QFrame):
+    """A titled control group (VIDEO / AUDIO) on the plugin faceplate."""
+
+    def __init__(self, title, subtitle, accent, parent=None):
+        super().__init__(parent)
+        self.title, self.subtitle, self.accent = title, subtitle, accent
+        self.lay = QVBoxLayout(self)
+        self.lay.setContentsMargins(16, 34, 16, 10)
+        self.lay.setSpacing(6)
+        self.header_right = QHBoxLayout()
+        self.header_right.setContentsMargins(0, 0, 0, 0)
+        self._hr = QWidget(self)
+        self._hr.setLayout(self.header_right)
+
+    def resizeEvent(self, e):
+        w = self._hr.sizeHint().width()
+        self._hr.setGeometry(self.width() - w - 14, 6, w, 24)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        g = QLinearGradient(r.topLeft(), r.bottomLeft())
+        g.setColorAt(0, QColor(255, 255, 255, 14))
+        g.setColorAt(1, QColor(255, 255, 255, 5))
+        p.setPen(QPen(QColor(255, 255, 255, 30), 1))
+        p.setBrush(g)
+        p.drawRoundedRect(r, 14, 14)
+        # accent stripe + title
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self.accent)
+        p.drawRoundedRect(QRectF(16, 12, 4, 14), 2, 2)
+        p.setPen(QColor("white"))
+        f = font(9, QFont.Weight.Black, 2.5)
+        p.setFont(f)
+        p.drawText(QPointF(28, 24), self.title)
+        p.setPen(C_MUTED)
+        p.setFont(font(8.5))
+        p.drawText(QPointF(28 + QFontMetrics(f).horizontalAdvance(self.title) + 12, 24), self.subtitle)
+
+
+# --------------------------------------------------------------------------
+# Surround / audio visualiser
+# --------------------------------------------------------------------------
+class AnalysisWorker(QThread):
+    result = Signal(int, str, object)
+    finished_all = Signal(int)
+
+    def __init__(self, req_id, ffmpeg, info, settings, modes, workdir):
+        super().__init__()
+        self.req_id, self.ffmpeg, self.info, self.s = req_id, ffmpeg, info, settings
+        self.modes, self.workdir = modes, workdir
+        self.cancel = False
+
+    def run(self):
+        import subprocess
+        for mode in self.modes:
+            if self.cancel:
+                break
+            txt = f"sv_{self.req_id}_{mode.replace(' ', '').replace('.', '')}.txt"
+            res = {"labels": E.analysis_labels(self.info, mode), "rms": [], "peak": [], "eb": {}, "error": ""}
+            try:
+                r = subprocess.run(E.analysis_command(self.ffmpeg, self.info, self.s, mode, txt),
+                                   capture_output=True, text=True, cwd=self.workdir, timeout=180,
+                                   creationflags=E.CREATE_NO_WINDOW, encoding="utf-8", errors="replace")
+                path = os.path.join(self.workdir, txt)
+                if r.returncode != 0 or not os.path.exists(path):
+                    res["error"] = (r.stderr.strip().splitlines() or ["analysis failed"])[-1]
+                else:
+                    res.update(E.parse_levels(path))
+                    res["eb"] = E.parse_ebur128(r.stderr)
+                    width = len(res["rms"][0]) if res["rms"] else len(res["labels"])
+                    if width != len(res["labels"]):   # trust what FFmpeg actually produced
+                        res["labels"] = E.analysis_labels(E.MediaInfo(path="", channels=width), "Original")
+                    os.remove(path)
+            except Exception as e:  # noqa: BLE001
+                res["error"] = str(e)
+            self.result.emit(self.req_id, mode, res)
+        self.finished_all.emit(self.req_id)
+
+
+def _heat(t: float) -> QColor:
+    stops = [(0.0, QColor("#15142c")), (0.30, QColor("#26307a")), (0.55, QColor("#3b8fe0")),
+             (0.72, QColor("#4fd6f2")), (0.88, QColor("#ee6cc8")), (1.0, QColor("#fff1b8"))]
+    t = max(0.0, min(1.0, t))
+    for (a, ca), (b, cb) in zip(stops, stops[1:]):
+        if t <= b:
+            k = (t - a) / (b - a)
+            return QColor(int(ca.red() + (cb.red() - ca.red()) * k), int(ca.green() + (cb.green() - ca.green()) * k),
+                          int(ca.blue() + (cb.blue() - ca.blue()) * k))
+    return stops[-1][1]
+
+
+class SurroundView(QWidget):
+    """Top-down speaker room + per-channel meters + channel/time heat map for each audio mode."""
+    CH_ANGLE = {"L": -30, "R": 30, "C": 0, "LFE": -24, "Ls": -110, "Rs": 110, "Lb": -150, "Rb": 150, "M": 0}
+    CH_COLOR = {"L": C_CYAN, "R": C_CYAN, "C": C_GOLD, "LFE": C_PURPLE, "Ls": C_PINK, "Rs": C_PINK,
+                "Lb": C_PINK, "Rb": C_PINK, "M": C_CYAN}
+    CH_NAME = {"L": "Front L", "R": "Front R", "C": "Centre", "LFE": "LFE (sub)", "Ls": "Surround L",
+               "Rs": "Surround R", "Lb": "Back L", "Rb": "Back R", "M": "Mono"}
+    BLURB = {
+        "Original": "The untouched source track, as it is today.",
+        "Stereo": "Your clean-up only (noise reduction and loudness), with the original channel layout.",
+        "5.1": "Spatial upmix: sound common to L and R is steered into the centre, bass into the LFE, and "
+               "ambience and wide content into the surrounds.",
+        "5.1 Hall": "Hall: compressed and lifted fronts, dialogue-enhanced centre, doubled LFE, and surrounds "
+                    "pushed up with delay, a 3 kHz low-pass and widening, for a room-filling sound.",
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.data: dict[str, dict] = {}
+        self.mode = "5.1"
+        self.message = "Select a file to see what each surround mode does to its audio."
+        self.excerpt = (0.0, 0.0)
+        self.pos = 0.0
+        self.playing = True
+        self._t0 = time.time()
+        self.seg = Segmented(E.ANALYSIS_MODES, "5.1", small=True, parent=self, tips={
+            m: self.BLURB[m] for m in E.ANALYSIS_MODES})
+        self.seg.changed.connect(self.set_mode)
+        self.timer = QTimer(self, interval=40, timeout=self._tick)
+        self.setMinimumHeight(300)
+        self.setMouseTracking(True)
+
+    # ---- data ----
+    def clear(self, message):
+        self.data = {}
+        self.message = message
+        self.timer.stop()
+        self.update()
+
+    def set_result(self, mode, res, excerpt):
+        self.data[mode] = res
+        self.excerpt = excerpt
+        self.message = ""
+        if not self.timer.isActive():
+            self._t0 = time.time() - self.pos
+            self.timer.start()
+        self.update()
+
+    def set_mode(self, m):
+        self.mode = m
+        self.seg.set_current(m)
+        self.update()
+
+    def _tick(self):
+        d = self.data.get(self.mode)
+        n = len(d["rms"]) if d else 0
+        if not n:
+            return
+        if self.playing:
+            self.pos = (time.time() - self._t0) % (n * E.ANALYSIS_STEP)
+        self.update()
+
+    def hideEvent(self, e):
+        self.timer.stop()
+
+    def showEvent(self, e):
+        if self.data:
+            self._t0 = time.time() - self.pos
+            self.timer.start()
+
+    # ---- geometry ----
+    def resizeEvent(self, e):
+        w = self.seg.sizeHint().width()
+        self.seg.setGeometry(0, 0, min(w, self.width()), self.seg.height())
+
+    def _areas(self):
+        top = 32
+        summary_h = 62
+        body_h = self.height() - top - summary_h - 4
+        room_w = min(self.width() * 0.46, body_h * 1.25)
+        room = QRectF(0, top, room_w, body_h)
+        rx = room_w + 14
+        meter_h = body_h * 0.52
+        meters = QRectF(rx + 4, top, self.width() - rx - 4, meter_h)
+        heat = QRectF(rx + 30, top + meter_h + 22, self.width() - rx - 34, body_h - meter_h - 38)
+        summary = QRectF(0, self.height() - summary_h, self.width(), summary_h)
+        return room, meters, heat, summary
+
+    def mousePressEvent(self, e):
+        _, _, heat, _ = self._areas()
+        d = self.data.get(self.mode)
+        if d and d["rms"] and heat.adjusted(0, -4, 0, 4).contains(e.position()):
+            n = len(d["rms"])
+            self.pos = max(0.0, min(0.999, (e.position().x() - heat.left()) / heat.width())) * n * E.ANALYSIS_STEP
+            self._t0 = time.time() - self.pos
+        elif self._areas()[0].contains(e.position()):
+            self.playing = not self.playing
+            self._t0 = time.time() - self.pos
+        self.update()
+
+    # ---- helpers ----
+    @staticmethod
+    def _avg_db(rows, i):
+        import math
+        vals = [r[i] for r in rows if i < len(r)]
+        if not vals:
+            return -120.0
+        p = sum(10 ** (v / 10) for v in vals) / len(vals)
+        return 10 * math.log10(p) if p > 0 else -120.0
+
+    def _level_now(self, d, i):
+        rows = d["rms"]
+        f = self.pos / E.ANALYSIS_STEP
+        k = min(int(f), len(rows) - 1)
+        k2 = min(k + 1, len(rows) - 1)
+        t = f - int(f)
+        a = rows[k][i] if i < len(rows[k]) else -120
+        b = rows[k2][i] if i < len(rows[k2]) else -120
+        return a * (1 - t) + b * t
+
+    @staticmethod
+    def _t(db):
+        return max(0.0, min(1.0, (db + 60) / 60))
+
+    # ---- painting ----
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        room, meters, heat, summary = self._areas()
+        d = self.data.get(self.mode)
+        # status (top-right)
+        p.setFont(font(8))
+        p.setPen(C_DIM)
+        st, du = self.excerpt
+        if d:
+            info = f"{du:.0f} s excerpt from {E.fmt_time(st)}  ·  {'click the room to pause' if self.playing else 'paused'}"
+        else:
+            info = "analysing…" if not self.message else ""
+        p.drawText(QRectF(self.seg.width() + 10, 0, self.width() - self.seg.width() - 10, 24),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, info)
+        if self.message or not d:
+            p.setPen(C_MUTED)
+            p.setFont(font(9.5))
+            p.drawText(QRectF(20, 40, self.width() - 40, self.height() - 60),
+                       Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                       self.message or f"Analysing “{self.mode}”…")
+            return
+        if d.get("error"):
+            p.setPen(C_RED)
+            p.setFont(font(9))
+            p.drawText(room, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, d["error"])
+            return
+        labels = d["labels"]
+        have = bool(d["rms"])
+        now = {lab: (self._level_now(d, i) if have else -120) for i, lab in enumerate(labels)}
+        avg = {lab: self._avg_db(d["rms"], i) for i, lab in enumerate(labels)}
+        self._paint_room(p, room, labels, now, avg)
+        self._paint_meters(p, meters, labels, now, avg, d)
+        self._paint_heat(p, heat, labels, d)
+        self._paint_summary(p, summary, labels, avg, d)
+
+    def _paint_room(self, p, r, labels, now, avg):
+        import math
+        R = max(30.0, min((r.width() / 2 - 34) / 0.94, (r.height() - 90) / 1.34))
+        cx, cy = r.center().x(), r.top() + 56 + R + (r.height() - 90 - 1.34 * R) / 2
+        # floor rings
+        floor = QRadialGradient(QPointF(cx, cy), R * 1.25)
+        floor.setColorAt(0, QColor(80, 90, 200, 40))
+        floor.setColorAt(1, QColor(80, 90, 200, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(floor)
+        p.drawEllipse(QPointF(cx, cy), R * 1.25, R * 1.25)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for k, a in ((1.0, 40), (0.66, 22), (0.33, 14)):
+            p.setPen(QPen(QColor(255, 255, 255, a), 1, Qt.PenStyle.DashLine if k < 1 else Qt.PenStyle.SolidLine))
+            p.drawEllipse(QPointF(cx, cy), R * k, R * k)
+        p.setPen(C_DIM)
+        p.setFont(font(7, QFont.Weight.Bold, 1.5))
+        p.drawText(QRectF(cx - 40, cy - R - 56, 80, 12), Qt.AlignmentFlag.AlignCenter, "SCREEN")
+        p.setPen(QPen(QColor(255, 255, 255, 60), 2))
+        p.drawLine(QPointF(cx - R * 0.6, cy - R - 42), QPointF(cx + R * 0.6, cy - R - 42))
+        # all speaker positions of a 5.1 room (dim when this mode has no such channel)
+        slots = list(dict.fromkeys(["L", "C", "R", "LFE", "Ls", "Rs"] + labels))
+        for lab in slots:
+            if lab not in self.CH_ANGLE:
+                continue
+            ang = math.radians(self.CH_ANGLE[lab])
+            rad = R * (0.5 if lab == "LFE" else 1.0)
+            x, y = cx + math.sin(ang) * rad, cy - math.cos(ang) * rad
+            col = self.CH_COLOR.get(lab, C_BLUE)
+            if lab not in labels:
+                p.setPen(QPen(QColor(255, 255, 255, 35), 1, Qt.PenStyle.DashLine))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(x, y), 9, 9)
+                p.setPen(QColor(255, 255, 255, 50))
+                p.setFont(font(7.5, QFont.Weight.DemiBold))
+                ly = y - 24 if abs(self.CH_ANGLE[lab]) < 90 and lab != "LFE" else y + 11
+                p.drawText(QRectF(x - 30, ly, 60, 12), Qt.AlignmentFlag.AlignCenter, lab)
+                continue
+            t = self._t(now[lab])
+            # sound ray to the listener
+            p.setPen(QPen(rgba(col, int(20 + 120 * t)), 1 + 3 * t))
+            p.drawLine(QPointF(x, y), QPointF(cx + (x - cx) * 0.18, cy + (y - cy) * 0.18))
+            # glow
+            gr = 10 + 34 * t
+            glow = QRadialGradient(QPointF(x, y), gr)
+            glow.setColorAt(0, rgba(col, int(60 + 160 * t)))
+            glow.setColorAt(1, rgba(col, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(QPointF(x, y), gr, gr)
+            # speaker body
+            body = QRectF(x - 8, y - 8, 16, 16) if lab != "LFE" else QRectF(x - 10, y - 7, 20, 14)
+            p.setBrush(QColor("#1b1a3a"))
+            p.setPen(QPen(col, 1.6))
+            p.drawRoundedRect(body, 4, 4)
+            p.setBrush(rgba(col, int(80 + 175 * t)))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(body.center(), 3 + 2 * t, 3 + 2 * t)
+            p.setPen(C_TEXT)
+            p.setFont(font(7.5, QFont.Weight.Bold))
+            front = abs(self.CH_ANGLE[lab]) < 90 and lab != "LFE"
+            ly = y - 33 if front else y + 10
+            if lab == "LFE":
+                lr = QRectF(x - 92, y - 11, 80, 12)
+                al = Qt.AlignmentFlag.AlignRight
+            else:
+                lr = QRectF(x - 40, ly, 80, 12)
+                al = Qt.AlignmentFlag.AlignCenter
+            p.drawText(lr, al, lab)
+            p.setPen(C_MUTED)
+            p.setFont(font(7))
+            p.drawText(lr.translated(0, 11), al, f"{avg[lab]:.0f} dB" if avg[lab] > -100 else "silent")
+        # listener
+        p.setBrush(QColor("#d9dcff"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(cx, cy), 9, 10)
+        p.setBrush(QColor("#9da2e0"))
+        p.drawEllipse(QPointF(cx - 9, cy), 2.5, 4)
+        p.drawEllipse(QPointF(cx + 9, cy), 2.5, 4)
+        p.setPen(QPen(QColor("#d9dcff"), 2))
+        p.drawLine(QPointF(cx, cy - 10), QPointF(cx, cy - 14))
+        if not self.playing:
+            p.setPen(C_MUTED)
+            p.setFont(font(7.5, QFont.Weight.Bold, 1.5))
+            p.drawText(QRectF(cx - 40, cy + 14, 80, 12), Qt.AlignmentFlag.AlignCenter, "PAUSED")
+
+    def _paint_meters(self, p, r, labels, now, avg, d):
+        n = len(labels)
+        if not n:
+            return
+        p.setFont(font(7))
+        top, bot = r.top() + 6, r.bottom() - 30
+        for db in (0, -12, -24, -36, -48, -60):
+            y = bot - (bot - top) * self._t(db)
+            p.setPen(QPen(QColor(255, 255, 255, 14), 1))
+            p.drawLine(QPointF(r.left() + 22, y), QPointF(r.right(), y))
+            p.setPen(C_DIM)
+            p.drawText(QRectF(r.left() - 6, y - 6, 24, 12), Qt.AlignmentFlag.AlignRight, f"{db}")
+        span = (r.width() - 28) / n
+        bw = min(16.0, span * 0.55)
+        f = self.pos / E.ANALYSIS_STEP
+        k = min(int(f), len(d["peak"]) - 1) if d["peak"] else 0
+        for i, lab in enumerate(labels):
+            x = r.left() + 28 + span * i + (span - bw) / 2
+            col = self.CH_COLOR.get(lab, C_BLUE)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 12))
+            p.drawRoundedRect(QRectF(x, top, bw, bot - top), 3, 3)
+            h = (bot - top) * self._t(now[lab])
+            g = QLinearGradient(0, bot, 0, top)
+            g.setColorAt(0, rgba(col, 120))
+            g.setColorAt(1, col.lighter(130))
+            p.setBrush(g)
+            p.drawRoundedRect(QRectF(x, bot - h, bw, h), 3, 3)
+            # average marker + peak tick
+            ya = bot - (bot - top) * self._t(avg[lab])
+            p.setPen(QPen(QColor("white"), 1.5))
+            p.drawLine(QPointF(x - 3, ya), QPointF(x + bw + 3, ya))
+            if d["peak"]:
+                pk = d["peak"][k][i] if i < len(d["peak"][k]) else -120
+                yp = bot - (bot - top) * self._t(pk)
+                p.setPen(QPen(C_ORANGE, 2))
+                p.drawLine(QPointF(x, yp), QPointF(x + bw, yp))
+            p.setPen(C_TEXT)
+            p.setFont(font(7.5, QFont.Weight.Bold))
+            p.drawText(QRectF(x - 14, bot + 4, bw + 28, 12), Qt.AlignmentFlag.AlignCenter, lab)
+            p.setFont(font(7))
+        p.setPen(C_DIM)
+        p.setFont(font(7))
+        p.drawText(QRectF(r.left(), bot + 17, r.width(), 12), Qt.AlignmentFlag.AlignCenter,
+                   "bar = now   white = average   orange = peak")
+
+    def _paint_heat(self, p, r, labels, d):
+        rows = d["rms"]
+        n = len(labels)
+        if not rows or not n:
+            return
+        p.setPen(C_MUTED)
+        p.setFont(font(8))
+        p.drawText(QRectF(r.left(), r.top() - 16, r.width(), 14), Qt.AlignmentFlag.AlignLeft,
+                   "Over time  ·  click to jump")
+        rh = r.height() / n
+        cw = r.width() / len(rows)
+        for i, lab in enumerate(labels):
+            y = r.top() + rh * i
+            p.setPen(self.CH_COLOR.get(lab, C_BLUE))
+            p.setFont(font(7.5, QFont.Weight.Bold))
+            p.drawText(QRectF(r.left() - 34, y, 30, rh), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lab)
+            for j, row in enumerate(rows):
+                v = row[i] if i < len(row) else -120
+                p.fillRect(QRectF(r.left() + cw * j, y + 1, cw + 0.6, rh - 2), _heat(self._t(v)))
+        px = r.left() + r.width() * (self.pos / (len(rows) * E.ANALYSIS_STEP))
+        p.setPen(QPen(QColor("white"), 2))
+        p.drawLine(QPointF(px, r.top() - 3), QPointF(px, r.bottom() + 3))
+        p.setPen(C_DIM)
+        p.setFont(font(7))
+        st, du = self.excerpt
+        for k in range(5):
+            x = r.left() + r.width() * k / 4
+            box = QRectF(x - 25, r.bottom() + 2, 50, 12)
+            al = Qt.AlignmentFlag.AlignCenter
+            if k == 0:
+                box, al = QRectF(x, r.bottom() + 2, 50, 12), Qt.AlignmentFlag.AlignLeft
+            elif k == 4:
+                box, al = QRectF(x - 50, r.bottom() + 2, 50, 12), Qt.AlignmentFlag.AlignRight
+            p.drawText(box, al, E.fmt_time(st + du * k / 4))
+
+    def _paint_summary(self, p, r, labels, avg, d):
+        eb = d.get("eb", {})
+        bits = []
+        front = [avg[l] for l in ("L", "R") if l in avg]
+        fdb = max(front) if front else None
+        if fdb is not None and fdb > -100:
+            if "C" in avg:
+                bits.append(f"centre {avg['C'] - fdb:+.1f} dB")
+            rear = [avg[l] for l in ("Ls", "Rs") if l in avg]
+            if rear:
+                bits.append(f"surrounds {max(rear) - fdb:+.1f} dB")
+            if "LFE" in avg:
+                bits.append(f"LFE {avg['LFE'] - fdb:+.1f} dB")
+        if bits:
+            bits[0] = bits[0][0].upper() + bits[0][1:]
+            rel = "  ·  ".join(bits) + " vs the front pair"
+        else:
+            rel = {1: "Mono", 2: "Stereo"}.get(len(labels), f"{len(labels)} channels")
+        loud = ""
+        if "I" in eb:
+            loud = f"{eb['I']:.1f} LUFS" + (f"  ·  peak {eb['TP']:.1f} dBFS" if "TP" in eb else "") + \
+                   (f"  ·  range {eb['LRA']:.1f} LU" if "LRA" in eb else "")
+        orig = self.data.get("Original", {}).get("eb", {})
+        if self.mode != "Original" and "I" in orig and "I" in eb:
+            loud += f"   (source {orig['I']:.1f} LUFS)"
+        p.setPen(C_ORANGE)
+        p.setFont(font(8.5, QFont.Weight.DemiBold))
+        p.drawText(QRectF(r.left(), r.top(), r.width(), 15), Qt.AlignmentFlag.AlignLeft, rel)
+        p.setPen(C_GOLD)
+        p.drawText(QRectF(r.left(), r.top() + 15, r.width(), 15), Qt.AlignmentFlag.AlignLeft, loud)
+        p.setPen(C_MUTED)
+        p.setFont(font(8))
+        p.drawText(QRectF(r.left(), r.top() + 31, r.width(), r.height() - 31),
+                   Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap, self.BLURB.get(self.mode, ""))
+
+
+# --------------------------------------------------------------------------
 # Updates
 # --------------------------------------------------------------------------
 class CheckWorker(QThread):
@@ -1525,6 +1998,11 @@ class Main(QWidget):
         self._auto_checked = False
         self._force_close = False
         self.preview_timer = QTimer(self, singleShot=True, interval=350, timeout=self.render_preview)
+        self.analysis_timer = QTimer(self, singleShot=True, interval=500, timeout=self.run_analysis)
+        self.analysis_cache: dict = {}
+        self.analysis_worker = None
+        self.analysis_req = 0
+        self.analysis_key = None
 
         self.build_ui()
         self.load_luts()
@@ -1796,7 +2274,7 @@ class Main(QWidget):
         self.right_title = Caption("Preview", 11, C_TEXT, QFont.Weight.DemiBold)
         rt.addWidget(self.right_title)
         rt.addStretch(1)
-        self.right_seg = Segmented(["Preview", "LUT curve", "Command", "Log"], small=True)
+        self.right_seg = Segmented(["Preview", "LUT curve", "Surround", "Command", "Log"], small=True)
         self.right_seg.changed.connect(self.on_right_tab)
         rt.addWidget(self.right_seg)
         self.right_hdr = rt
@@ -1822,7 +2300,8 @@ class Main(QWidget):
         copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.cmd_view.toPlainText()))
         cb.addWidget(copy)
         cl.addLayout(cb)
-        for w in (self.preview, self.curve, cmdw, self.log_view):
+        self.surround = SurroundView()
+        for w in (self.preview, self.curve, cmdw, self.log_view, self.surround):
             self.stack.addWidget(w)
         right.lay.addWidget(self.stack, 1)
         self.geom_line = Caption("", 8.5, C_MUTED)
@@ -1831,9 +2310,16 @@ class Main(QWidget):
         mid.addWidget(right, 38)
         root.addLayout(mid, 1)
 
-        # ---- controls ----
-        ctr = QHBoxLayout()
-        ctr.setSpacing(4)
+        # ---- controls: VIDEO + AUDIO sections ----
+        sections = QHBoxLayout()
+        sections.setSpacing(10)
+        vsec = Section("VIDEO", "upscale  ·  clean-up  ·  encode", C_CYAN)
+        asec = Section("AUDIO", "level  ·  noise  ·  surround", C_PINK)
+        self.vsec, self.asec = vsec, asec
+
+        # video: knobs + options
+        vrow = QHBoxLayout()
+        vrow.setSpacing(4)
         self.k_quality = Knob("Quality", 10, 40, self.s.quality, 1, big=True,
                               fmt=lambda v: f"CQ {v:.0f}" + ("  ·  best" if v <= 14 else "  ·  great" if v <= 18
                                                              else "  ·  good" if v <= 23 else "  ·  small"),
@@ -1850,19 +2336,22 @@ class Main(QWidget):
                                   "upscaled and sharpened. 1-3 for clean footage, 5+ for old video.")
         for k in (self.k_quality, self.k_sharpen, self.k_denoise):
             k.valueChanged.connect(self.on_control)
-            ctr.addWidget(k)
-        ctr.addSpacing(18)
+            vrow.addWidget(k)
+        vrow.addSpacing(14)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(8)
+        def make_grid():
+            g = QGridLayout()
+            g.setHorizontalSpacing(10)
+            g.setVerticalSpacing(8)
+            return g
 
-        def seg_row(r, c, label, seg):
+        def seg_row(g, r, c, label, seg):
             lab = Caption(label, 8.5, C_MUTED, QFont.Weight.DemiBold)
-            grid.addWidget(lab, r, c * 2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            grid.addWidget(seg, r, c * 2 + 1, Qt.AlignmentFlag.AlignLeft)
+            g.addWidget(lab, r, c * 2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            g.addWidget(seg, r, c * 2 + 1, Qt.AlignmentFlag.AlignLeft)
             seg.changed.connect(self.on_control)
 
+        vgrid = make_grid()
         self.seg_res = Segmented(list(E.RESOLUTIONS), tips={
             "4K UHD": "3840×2160 — YouTube gives 4K uploads its best (VP9/AV1) encode.",
             "Source": "Keep the source resolution (HDR / clean-up only)."})
@@ -1881,18 +2370,48 @@ class Main(QWidget):
             "x265 CPU": "libx265 Main10 with full HDR10 mastering-display metadata. Slowest, archival."})
         self.seg_fps = Segmented(E.FPS_OPTS, tips={"Source": "Keep the original frame rate.",
                                                    "60": "Convert to 60 fps (frame duplication, no interpolation)."})
-        seg_row(0, 0, "Resolution", self.seg_res)
-        seg_row(1, 0, "Framing", self.seg_frame)
-        seg_row(2, 0, "Scaler", self.seg_scaler)
-        seg_row(0, 1, "Encoder", self.seg_enc)
-        seg_row(1, 1, "Frame rate", self.seg_fps)
-        self.audio_t = Toggle("Copy as-is", tip="Off: AAC 48 kHz (YouTube's preferred). On: pass the original\n"
-                                                "audio through untouched (only when no audio processing is on).")
-        self.audio_t.toggled.connect(self.on_control)
-        grid.addWidget(Caption("Audio", 8.5, C_MUTED, QFont.Weight.DemiBold), 2, 2,
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self.audio_t, 2, 3)
+        seg_row(vgrid, 0, 0, "Resolution", self.seg_res)
+        seg_row(vgrid, 1, 0, "Framing", self.seg_frame)
+        seg_row(vgrid, 2, 0, "Scaler", self.seg_scaler)
+        seg_row(vgrid, 0, 1, "Encoder", self.seg_enc)
+        seg_row(vgrid, 1, 1, "Frame rate", self.seg_fps)
+        vrow.addLayout(vgrid)
+        vrow.addStretch(1)
+        vsec.lay.addLayout(vrow)
 
+        # video: detailed
+        self.detail_v = QWidget()
+        dl = QHBoxLayout(self.detail_v)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(0)
+        dtag = Caption("DETAILED", 8, C_DIM, QFont.Weight.Bold)
+        dl.addWidget(dtag)
+        dl.addSpacing(12)
+        self.k_preset = Knob("NVENC preset", 1, 7, self.s.nv_preset, 1,
+                             fmt=lambda v: f"p{v:.0f}  ·  " + ("fastest" if v <= 2 else "fast" if v <= 4
+                                                              else "slow" if v <= 6 else "best"),
+                             tip="p7 = slowest / best quality per bit.")
+        self.k_cll = Knob("MaxCLL", 400, 4000, self.s.max_cll, 100, accent=C_ORANGE,
+                          fmt=lambda v: f"{v:.0f} nits", tip="x265 only: content light level written to the HDR10 SEI.")
+        self.k_fall = Knob("MaxFALL", 100, 1000, self.s.max_fall, 50, accent=C_ORANGE,
+                           fmt=lambda v: f"{v:.0f} nits", tip="x265 only: frame-average light level.")
+        for k in (self.k_preset, self.k_cll, self.k_fall):
+            k.valueChanged.connect(self.on_control)
+            dl.addWidget(k)
+        xv = QVBoxLayout()
+        xv.addStretch(1)
+        xv.addWidget(Caption("x265 preset", 8.5, C_MUTED, QFont.Weight.DemiBold))
+        self.seg_x265 = Segmented(["medium", "slow", "slower"], small=True)
+        self.seg_x265.changed.connect(self.on_control)
+        xv.addWidget(self.seg_x265)
+        xv.addStretch(1)
+        dl.addSpacing(16)
+        dl.addLayout(xv)
+        dl.addStretch(1)
+        vsec.lay.addWidget(self.detail_v)
+
+        # audio: options
+        agrid = make_grid()
         self.seg_loud = Segmented(E.LOUDNESS, small=True, tips={
             "Off": "Leave the level alone.",
             "-14": "-14 LUFS, true peak -1 dB: YouTube / Spotify playback level.",
@@ -1908,60 +2427,47 @@ class Main(QWidget):
             "5.1": "Upmix stereo to 5.1 with FFmpeg's spatial surround upmixer (AAC 5.1, 512 kb/s+).",
             "5.1 Hall": "Your SurroundHall chain: normalise, upmix, compress and lift the fronts, enhance\n"
                         "dialogue in the centre, double the LFE, and widen and delay the rears into a hall."})
-        lab = Caption("AUDIO", 8, C_DIM, QFont.Weight.Bold)
-        grid.addWidget(lab, 0, 4, 1, 2, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
-        lab.setContentsMargins(4, 0, 0, 0)
-        for r, (name, seg) in enumerate((("Loudness", self.seg_loud), ("Noise", self.seg_adn),
-                                         ("Surround", self.seg_sur))):
-            pass
-        grid.addWidget(Caption("Loudness", 8.5, C_MUTED, QFont.Weight.DemiBold), 0, 4,
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self.seg_loud, 0, 5, Qt.AlignmentFlag.AlignLeft)
-        grid.addWidget(Caption("Noise", 8.5, C_MUTED, QFont.Weight.DemiBold), 1, 4,
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self.seg_adn, 1, 5, Qt.AlignmentFlag.AlignLeft)
-        grid.addWidget(Caption("Surround", 8.5, C_MUTED, QFont.Weight.DemiBold), 2, 4,
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self.seg_sur, 2, 5, Qt.AlignmentFlag.AlignLeft)
-        lab.hide()
-        for seg in (self.seg_loud, self.seg_adn, self.seg_sur):
-            seg.changed.connect(self.on_control)
-        ctr.addLayout(grid)
-        ctr.addStretch(1)
+        seg_row(agrid, 0, 0, "Loudness", self.seg_loud)
+        seg_row(agrid, 1, 0, "Noise", self.seg_adn)
+        seg_row(agrid, 2, 0, "Surround", self.seg_sur)
+        self.audio_t = Toggle("Copy as-is", tip="Off: AAC 48 kHz (YouTube's preferred). On: pass the original\n"
+                                                "audio through untouched (only when no audio processing is on).")
+        self.audio_t.toggled.connect(self.on_control)
+        agrid.addWidget(Caption("Output", 8.5, C_MUTED, QFont.Weight.DemiBold), 3, 0,
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        orow = QHBoxLayout()
+        orow.setSpacing(10)
+        orow.addWidget(self.audio_t)
+        orow.addStretch(1)
+        self.viz_btn = Pill("See it  ›", "ghost", h=26, size=8.5)
+        self.viz_btn.setToolTip("Open the Surround view: see where each mode puts the sound in the room.")
+        self.viz_btn.clicked.connect(lambda: self.right_seg.set_current("Surround", emit=True))
+        orow.addWidget(self.viz_btn)
+        agrid.addLayout(orow, 3, 1)
+        arow = QHBoxLayout()
+        arow.addLayout(agrid)
+        arow.addStretch(1)
+        asec.lay.addLayout(arow)
 
-        # detailed knobs
-        self.detail = QWidget()
-        dl = QHBoxLayout(self.detail)
-        dl.setContentsMargins(0, 0, 0, 0)
-        dl.setSpacing(0)
-        dtag = Caption("DETAILED", 8, C_DIM, QFont.Weight.Bold)
-        dl.addWidget(dtag)
-        dl.addSpacing(12)
-        self.k_preset = Knob("NVENC preset", 1, 7, self.s.nv_preset, 1,
-                             fmt=lambda v: f"p{v:.0f}  ·  " + ("fastest" if v <= 2 else "fast" if v <= 4
-                                                              else "slow" if v <= 6 else "best"),
-                             tip="p7 = slowest / best quality per bit.")
+        # audio: detailed
+        self.detail_a = QWidget()
+        da = QHBoxLayout(self.detail_a)
+        da.setContentsMargins(0, 0, 0, 0)
+        da.setSpacing(0)
+        da.addWidget(Caption("DETAILED", 8, C_DIM, QFont.Weight.Bold))
+        da.addSpacing(12)
         self.k_audio = Knob("AAC bitrate", 128, 512, self.s.audio_kbps, 32, accent=C_GREEN,
-                            fmt=lambda v: f"{v:.0f} kb/s", tip="YouTube recommends 384 kb/s for stereo.")
-        self.k_cll = Knob("MaxCLL", 400, 4000, self.s.max_cll, 100, accent=C_ORANGE,
-                          fmt=lambda v: f"{v:.0f} nits", tip="x265 only: content light level written to the HDR10 SEI.")
-        self.k_fall = Knob("MaxFALL", 100, 1000, self.s.max_fall, 50, accent=C_ORANGE,
-                           fmt=lambda v: f"{v:.0f} nits", tip="x265 only: frame-average light level.")
-        for k in (self.k_preset, self.k_audio, self.k_cll, self.k_fall):
-            k.valueChanged.connect(self.on_control)
-            dl.addWidget(k)
-        xv = QVBoxLayout()
-        xv.addStretch(1)
-        xv.addWidget(Caption("x265 preset", 8.5, C_MUTED, QFont.Weight.DemiBold))
-        self.seg_x265 = Segmented(["medium", "slow", "slower"], small=True)
-        self.seg_x265.changed.connect(self.on_control)
-        xv.addWidget(self.seg_x265)
-        xv.addStretch(1)
-        dl.addSpacing(16)
-        dl.addLayout(xv)
-        dl.addStretch(1)
-        root.addLayout(ctr)
-        root.addWidget(self.detail)
+                            fmt=lambda v: f"{v:.0f} kb/s", tip="YouTube recommends 384 kb/s for stereo.\n"
+                                                               "5.1 output always uses at least 512 kb/s.")
+        self.k_audio.valueChanged.connect(self.on_control)
+        da.addWidget(self.k_audio)
+        da.addStretch(1)
+        asec.lay.addWidget(self.detail_a)
+
+        sections.addWidget(vsec, 64)
+        sections.addWidget(asec, 36)
+        root.addLayout(sections)
+        self.detail = self.detail_v   # kept for older code paths
 
         # ---- footer ----
         foot = QHBoxLayout()
@@ -1983,7 +2489,10 @@ class Main(QWidget):
         self.upd_btn.setMinimumWidth(150)
         self.upd_btn.setToolTip("Check GitHub for a new version of this app and a newer FFmpeg build.")
         self.upd_btn.clicked.connect(lambda: self.open_updates())
-        for b in (self.skip_btn, self.open_btn, self.ff_btn, self.upd_btn):
+        self.reg_btn = Pill("Register", "ghost", h=34, size=9.5)
+        self.reg_btn.clicked.connect(self.open_register)
+        self.refresh_register()
+        for b in (self.skip_btn, self.open_btn, self.ff_btn, self.upd_btn, self.reg_btn):
             foot.addWidget(b)
         root.addLayout(foot)
 
@@ -1991,8 +2500,10 @@ class Main(QWidget):
     def set_view(self, v):
         v = v if v in ("Simple", "Detailed") else "Simple"
         self.view_seg.set_current(v)
-        self.detail.setVisible(v == "Detailed")
-        opts = ["Preview", "LUT curve", "Command", "Log"] if v == "Detailed" else ["Preview", "LUT curve", "Log"]
+        self.detail_v.setVisible(v == "Detailed")
+        self.detail_a.setVisible(v == "Detailed")
+        opts = ["Preview", "LUT curve", "Surround", "Command", "Log"] if v == "Detailed" else \
+            ["Preview", "LUT curve", "Surround", "Log"]
         cur = self.right_seg.current if self.right_seg.current in opts else "Preview"
         new = Segmented(opts, cur, small=True)
         new.changed.connect(self.on_right_tab)
@@ -2003,11 +2514,13 @@ class Main(QWidget):
         self.qs.setValue("view", v)
 
     def on_right_tab(self, t):
-        idx = {"Preview": 0, "LUT curve": 1, "Command": 2, "Log": 3}[t]
+        idx = {"Preview": 0, "LUT curve": 1, "Command": 2, "Log": 3, "Surround": 4}[t]
         self.stack.setCurrentIndex(idx)
         self.right_title.setText(t)
         if t == "Command":
             self.update_command_view()
+        if t == "Surround":
+            self.schedule_analysis(0)
 
     def apply_settings_to_ui(self):
         self._applying = True
@@ -2479,9 +2992,72 @@ class Main(QWidget):
         self.cmd_view.setPlainText(" ".join(out).replace(" -", "\n  -") +
                                    f"\n\n(run from: {self.workdir})")
 
+    # ---------------- surround analysis ----------------
+    def schedule_analysis(self, delay=500):
+        if self.stack.currentWidget() is self.surround:
+            self.analysis_timer.start(delay)
+
+    def _analysis_key(self, info):
+        return (info.path, info.channels, self.s.audio_norm, self.s.audio_denoise)
+
+    def run_analysis(self):
+        sv = self.surround
+        want = {"Stereo": "Stereo", "5.1": "5.1", "5.1 Hall": "5.1 Hall"}.get(self.s.surround, "5.1")
+        if self.surround.mode != want and getattr(self, "_last_sur", None) != self.s.surround:
+            sv.set_mode(want)
+        self._last_sur = self.s.surround
+        info = self.selected_info()
+        if not self.ffmpeg:
+            sv.clear("FFmpeg not found.")
+            return
+        if not info:
+            sv.clear("Select a file to see what each surround mode does to its audio.")
+            return
+        if not info.has_audio:
+            sv.clear("This file has no audio track.")
+            return
+        key = self._analysis_key(info)
+        if key == self.analysis_key:
+            return
+        self.analysis_key = key
+        if self.analysis_worker and self.analysis_worker.isRunning():
+            self.analysis_worker.cancel = True
+        excerpt = E.analysis_excerpt(info)
+        cached = self.analysis_cache.get(key)
+        sv.clear("")
+        sv.excerpt = excerpt
+        if cached and len(cached) == len(E.ANALYSIS_MODES):
+            for m, res in cached.items():
+                sv.set_result(m, res, excerpt)
+            return
+        self.analysis_req += 1
+        req = self.analysis_req
+        modes = [sv.mode] + [m for m in E.ANALYSIS_MODES if m != sv.mode]
+        if info.channels > 2:   # multichannel source: upmix modes do not apply, still show the clean-up
+            modes = [m for m in modes if m in ("Original", "Stereo")] + [m for m in modes if m not in ("Original", "Stereo")]
+        st = E.Settings(**self.s.to_dict())
+        w = AnalysisWorker(req, self.ffmpeg, info, st, modes, self.workdir)
+        self.analysis_cache[key] = {}
+
+        def got(rid, mode, res, key=key):
+            self.analysis_cache.setdefault(key, {})[mode] = res
+            if rid == self.analysis_req:
+                sv.set_result(mode, res, excerpt)
+
+        w.result.connect(got)
+        def ended(w=w):
+            if self.analysis_worker is w:
+                self.analysis_worker = None
+            w.deleteLater()
+
+        w.finished.connect(ended)
+        self.analysis_worker = w
+        w.start()
+
     def render_preview(self):
         self.update_geom_line()
         self.update_command_view()
+        self.schedule_analysis()
         info = self.selected_info()
         if not info or not self.ffmpeg:
             return
@@ -2841,6 +3417,20 @@ class Main(QWidget):
             if msg.clickedButton() is yes:
                 self.open_updates(results=self.upd_results)
 
+    def refresh_register(self):
+        st = LIC.status()
+        if st.licensed:
+            self.reg_btn.setText("Registered")
+            self.reg_btn.set_style("ghost")
+        else:
+            self.reg_btn.setText(f"Trial · {st.days_left} day{'s' if st.days_left != 1 else ''}  —  Register")
+            self.reg_btn.set_style("lime")
+        self.reg_btn.setToolTip(st.message)
+
+    def open_register(self):
+        LicenseDialog(LIC, APP_NAME, self).exec()
+        self.refresh_register()
+
     def open_updates(self, results=None, check=False):
         if self.upd_dialog is None:
             self.upd_dialog = UpdateDialog(self)
@@ -2903,6 +3493,9 @@ class Main(QWidget):
         keep_awake(False)
         self.qs.setValue("geometry", self.saveGeometry())
         self.qs.setValue("settings", json.dumps(self.s.to_dict()))
+        if self.analysis_worker and self.analysis_worker.isRunning():
+            self.analysis_worker.cancel = True
+            self.analysis_worker.wait(3000)
         shutil.rmtree(self.workdir, ignore_errors=True)
         super().closeEvent(e)
 
@@ -2920,7 +3513,20 @@ def main():
     app.setStyle("Fusion")
     app.setStyleSheet(f"QToolTip{{background:#1f1e42;color:{C_TEXT.name()};border:1px solid {C_EDGE.name()};"
                       f"padding:6px;font: 9pt '{FONT}'}}"
-                      f"QMessageBox{{background:#24234d}} QMessageBox QLabel{{color:{C_TEXT.name()}}}")
+                      f"QMessageBox{{background:#24234d}} QMessageBox QLabel{{color:{C_TEXT.name()}}}"
+                      f"LicenseDialog, RequestDialog{{background:#24234d}}"
+                      f"LicenseDialog QLabel, RequestDialog QLabel{{color:{C_TEXT.name()}}}"
+                      f"LicenseDialog QLineEdit, LicenseDialog QPlainTextEdit, RequestDialog QLineEdit,"
+                      f"RequestDialog QPlainTextEdit{{background:#16152f;color:{C_TEXT.name()};"
+                      f"border:1px solid {C_EDGE.name()};border-radius:4px;padding:4px}}"
+                      f"LicenseDialog QPushButton, RequestDialog QPushButton{{background:#34336a;color:#dcdcf5;"
+                      f"border:1px solid {C_EDGE.name()};border-radius:6px;padding:6px 14px;font: 600 9pt '{FONT}'}}"
+                      f"LicenseDialog QPushButton:hover, RequestDialog QPushButton:hover{{background:#403f7c}}"
+                      f"LicenseDialog QPushButton:default, RequestDialog QPushButton:default{{background:#86d33a;"
+                      f"color:#132209;border-color:#c9f25e}}")
+    # 30-day trial, then a registration code is required
+    if enforce(LIC, APP_NAME) is None:
+        sys.exit(0)
     w = Main()
     w.show()
     # command-line: folder or files
