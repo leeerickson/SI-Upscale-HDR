@@ -1,0 +1,40 @@
+# SI Upscale HDR — by Streaming Idiot
+
+Batch-upscale a folder of SDR video to 4K and convert it to HDR10 for YouTube, with a choice of LUT looks.
+`dist\SI Upscale HDR.exe` is a single file you can copy anywhere.
+
+## Needs
+- FFmpeg (with ffprobe). Found automatically from PATH or next to the EXE, or point to it with **FFmpeg…**.
+- NVIDIA GPU for NVENC HEVC/AV1 (x265 CPU works without one). **GPU EWA** needs Vulkan (any recent NVIDIA/AMD driver).
+
+## Use
+1. **Choose your SDR folder** (or drop a folder/files on the window). Already-HDR files are detected and unticked.
+2. **Where to save**: defaults to `<source>\SI_4K_HDR`.
+3. **Pick your HDR look**: one of the 6 bundled LUTs, or **+ Add LUT** for your own SDR→PQ `.cube`.
+   You can also drop extra `.cube` files into a `luts` folder next to the EXE.
+4. Pick a preset (or adjust knobs) and press **START QUEUE**.
+
+## Pipeline (per file)
+`fps → colour tag (BT.709/601) → hqdn3d denoise → scale to target in 16-bit RGB (Lanczos / Spline / libplacebo EWA)
+→ CAS sharpen → 3D LUT (tetrahedral) → pad/crop → BT.2020nc 4:2:0 10-bit → NVENC/x265 → HDR10 VUI flags`
+
+NVENC: p7, multipass fullres, 32-frame lookahead, spatial and temporal AQ, CQ VBR, closed GOP at half the frame rate.
+x265 also writes mastering-display and MaxCLL/MaxFALL SEI.
+
+## Updates
+The **Updates** button (and a check at startup, which you can turn off) looks at:
+- **This app:** GitHub Releases of `leeerickson/SI-Upscale-HDR`. Publish a release tagged like `v1.2` with
+  `SI Upscale HDR.exe` attached (optionally `checksums.sha256`). The app downloads it, verifies it, and restarts into it.
+- **FFmpeg:** the FFmpeg-Builds project (Stable = newest numbered release, Nightly = master). It installs into
+  `%LOCALAPPDATA%\StreamingIdiot\SI Upscale HDR\ffmpeg` after a SHA-256 check and switches the app to it.
+  Other FFmpeg copies are left alone.
+
+You can choose **Skip this version**; the button turns lime with a count when something new is available.
+
+## Credits
+`luts/SDR-to_HDR.cube` ("NBCU Broadcast") is the SDR BT.709 → PQ BT.2100 conversion LUT, © 2023 NBCUniversal, LLC.
+It was designed by Chris Seeger (NBCU Advanced Technology) with Michael Drazin and built with Cromorama and Nick Shaw.
+It's included unaltered, with its header intact as NBCUniversal asks. The other LUTs are Streaming Idiot originals.
+
+## Rebuild
+`build.bat` (needs `pip install pyside6 pyinstaller pillow`).
