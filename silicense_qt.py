@@ -106,7 +106,7 @@ class LicenseDialog(QDialog):
 
         links = QHBoxLayout()
         if lic.buy_url:
-            b = QPushButton("Buy a license")
+            b = QPushButton(lic.buy_label)
             b.clicked.connect(lambda: webbrowser.open(lic.buy_url))
             links.addWidget(b)
         if lic.server_url:

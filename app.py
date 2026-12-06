@@ -33,17 +33,17 @@ from silicense import LicenseManager
 from silicense_qt import LicenseDialog, enforce
 
 APP_NAME = "SI Upscale HDR"
-VERSION = "v1.3"
+VERSION = "v1.3.1"
 
 # --------------------------------------------------------------------------
 # Registration  (codes come from the SI License Manager WordPress plugin)
 # --------------------------------------------------------------------------
-LICENSE_PUBLIC_KEY = "pykv7cskvuXL+h5LPhW7qTA3LsrAYeHb1vqfzLSQZRU="
-LICENSE_SERVER = ""     # your WordPress address, e.g. "https://example.com/" — turns on online checks,
-                        # "Request a code…" and "Lost your code?"
-LICENSE_BUY_URL = ""    # page where people buy a license; shows a "Buy a license" button when set
+LICENSE_PUBLIC_KEY = "/vIubaSf4s5Ub2XtUTgae/lWdjx2ADPvCinX6z5yCRg="   # from streamingidiot.com > SI Licenses > Settings & Keys
+LICENSE_SERVER = "https://streamingidiot.com/"   # online revoke check, "Request a code…", "Lost your code?"
+LICENSE_BUY_URL = "https://streamingidiot.com/register-your-software/"
 LIC = LicenseManager("si-upscale-hdr", LICENSE_PUBLIC_KEY, vendor="StreamingIdiot",
-                     server_url=LICENSE_SERVER, buy_url=LICENSE_BUY_URL, trial_days=30,
+                     server_url=LICENSE_SERVER, buy_url=LICENSE_BUY_URL,
+                     buy_label="Registration page", trial_days=30,
                      tiers={1: "Standard", 2: "Pro"})
 
 # --------------------------------------------------------------------------

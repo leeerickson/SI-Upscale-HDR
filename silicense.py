@@ -347,7 +347,8 @@ class LicenseStatus:
 
 class LicenseManager:
     def __init__(self, product_slug: str, public_key: str, *, server_url: str = "", trial_days: int = 30,
-                 vendor: str = "SI", tiers: dict | None = None, buy_url: str = "", recheck_days: int = 14,
+                 vendor: str = "SI", tiers: dict | None = None, buy_url: str = "", buy_label: str = "Buy a license",
+                 recheck_days: int = 14,
                  timeout: float = 8.0):
         self.slug = normalize_slug(product_slug)
         self.public_key = base64.b64decode(public_key)
@@ -357,6 +358,7 @@ class LicenseManager:
         self.trial_days = int(trial_days)
         self.tiers = tiers or {}
         self.buy_url = buy_url
+        self.buy_label = buy_label
         self.recheck_days = recheck_days
         self.timeout = timeout
         self._store = _Store(vendor, self.slug)
