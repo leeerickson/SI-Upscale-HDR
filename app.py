@@ -31,7 +31,7 @@ import engine as E
 import updater as U
 
 APP_NAME = "SI Upscale HDR"
-VERSION = "v1.1"
+VERSION = "v1.2"
 
 # --------------------------------------------------------------------------
 # Theme  (sampled from the SI VST plugin UIs)
@@ -1886,12 +1886,46 @@ class Main(QWidget):
         seg_row(2, 0, "Scaler", self.seg_scaler)
         seg_row(0, 1, "Encoder", self.seg_enc)
         seg_row(1, 1, "Frame rate", self.seg_fps)
-        self.audio_t = Toggle("Copy audio as-is", tip="Off: AAC 48 kHz (YouTube's preferred). On: pass the "
-                                                      "original audio through when MP4 allows it.")
+        self.audio_t = Toggle("Copy as-is", tip="Off: AAC 48 kHz (YouTube's preferred). On: pass the original\n"
+                                                "audio through untouched (only when no audio processing is on).")
         self.audio_t.toggled.connect(self.on_control)
         grid.addWidget(Caption("Audio", 8.5, C_MUTED, QFont.Weight.DemiBold), 2, 2,
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         grid.addWidget(self.audio_t, 2, 3)
+
+        self.seg_loud = Segmented(E.LOUDNESS, small=True, tips={
+            "Off": "Leave the level alone.",
+            "-14": "-14 LUFS, true peak -1 dB: YouTube / Spotify playback level.",
+            "-16": "-16 LUFS, true peak -1.5 dB: web and podcast standard (your normalize script).",
+            "-23": "-23 LUFS: EBU R128 broadcast."})
+        self.seg_adn = Segmented(E.AUDIO_DENOISE, small=True, tips={
+            "Off": "No audio noise reduction.",
+            "Light": "afftdn, 8 dB: hiss and room tone.",
+            "Medium": "afftdn, 14 dB: fans, HVAC, camera hum.",
+            "Strong": "afftdn, 22 dB: heavy noise (may sound processed)."})
+        self.seg_sur = Segmented(E.SURROUND, small=True, tips={
+            "Stereo": "Keep the original channel layout.",
+            "5.1": "Upmix stereo to 5.1 with FFmpeg's spatial surround upmixer (AAC 5.1, 512 kb/s+).",
+            "5.1 Hall": "Your SurroundHall chain: normalise, upmix, compress and lift the fronts, enhance\n"
+                        "dialogue in the centre, double the LFE, and widen and delay the rears into a hall."})
+        lab = Caption("AUDIO", 8, C_DIM, QFont.Weight.Bold)
+        grid.addWidget(lab, 0, 4, 1, 2, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
+        lab.setContentsMargins(4, 0, 0, 0)
+        for r, (name, seg) in enumerate((("Loudness", self.seg_loud), ("Noise", self.seg_adn),
+                                         ("Surround", self.seg_sur))):
+            pass
+        grid.addWidget(Caption("Loudness", 8.5, C_MUTED, QFont.Weight.DemiBold), 0, 4,
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self.seg_loud, 0, 5, Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(Caption("Noise", 8.5, C_MUTED, QFont.Weight.DemiBold), 1, 4,
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self.seg_adn, 1, 5, Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(Caption("Surround", 8.5, C_MUTED, QFont.Weight.DemiBold), 2, 4,
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self.seg_sur, 2, 5, Qt.AlignmentFlag.AlignLeft)
+        lab.hide()
+        for seg in (self.seg_loud, self.seg_adn, self.seg_sur):
+            seg.changed.connect(self.on_control)
         ctr.addLayout(grid)
         ctr.addStretch(1)
 
@@ -1991,6 +2025,9 @@ class Main(QWidget):
         self.seg_enc.set_current(s.encoder)
         self.seg_fps.set_current(s.fps)
         self.seg_x265.set_current(s.x265_preset)
+        self.seg_loud.set_current(s.audio_norm)
+        self.seg_adn.set_current(s.audio_denoise)
+        self.seg_sur.set_current(s.surround)
         self.hdr_t.setChecked(s.hdr)
         self.audio_t.setChecked(s.audio_copy)
         self.skip_t.setChecked(s.skip_existing)
@@ -2013,6 +2050,9 @@ class Main(QWidget):
         s.encoder = self.seg_enc.current
         s.fps = self.seg_fps.current
         s.x265_preset = self.seg_x265.current
+        s.audio_norm = self.seg_loud.current
+        s.audio_denoise = self.seg_adn.current
+        s.surround = self.seg_sur.current
         s.hdr = self.hdr_t.isChecked()
         s.audio_copy = self.audio_t.isChecked()
         s.skip_existing = self.skip_t.isChecked()
@@ -2060,7 +2100,9 @@ class Main(QWidget):
         self.seg_x265.setEnabled(x265)
         self.k_cll.setEnabled(x265 and s.hdr)
         self.k_fall.setEnabled(x265 and s.hdr)
-        self.k_audio.setEnabled(not s.audio_copy)
+        proc = E.audio_processing(s)
+        self.audio_t.setEnabled(not proc)
+        self.k_audio.setEnabled(proc or not s.audio_copy)
         self.seg_frame.setEnabled(s.resolution != "Source")
         self.lut_combo.setEnabled(s.hdr)
         self.cards[2].active = s.hdr
@@ -2488,7 +2530,7 @@ class Main(QWidget):
 
     # ---------------- queue execution ----------------
     def is_running(self):
-        return self.proc is not None
+        return getattr(self, "running", False) or self.proc is not None
 
     def toggle_queue(self):
         if self.is_running():
@@ -2516,6 +2558,7 @@ class Main(QWidget):
             QMessageBox.warning(self, APP_NAME, f"Can't create the output folder:\n{out}\n\n{e}")
             return
         self._lut_copied = None
+        self.running = True
         self.queue = rows
         self.done_count = 0
         self.stop_flag = False
@@ -2536,6 +2579,8 @@ class Main(QWidget):
         self.stop_flag = True
         if self.proc:
             self.proc.kill()
+        elif self.running:
+            QTimer.singleShot(0, self.finish_queue) if not self.queue else None
 
     def skip_current(self):
         if self.proc:
@@ -2556,19 +2601,36 @@ class Main(QWidget):
             self.update_summary()
             QTimer.singleShot(0, self.next_job)
             return
-        lut = self.lut_for_ffmpeg()
-        cmd = E.build_command(self.ffmpeg, info, self.s, dst, lut)
-        cmd[cmd.index("-n") if "-n" in cmd else cmd.index("-y")] = "-y"
+        self.cur_lut = self.lut_for_ffmpeg()
         self.cur_row, self.cur_dst, self.cur_start = row, dst, time.time()
-        self.prog = {}
-        self.stderr_tail.clear()
+        self.cur_measured = None
         self.skip_flag = False
+        self.table.scrollToItem(self.table.item(row, COL_FILE))
+        self.log(f"\n>>> {info.path}\n    → {dst}")
+        if info.has_audio and self.s.audio_norm != "Off":
+            self.phase = "measure"
+            self.measure_err = []
+            self.set_status(row, "Loudness…", "run", 0)
+            self.status_line.setText(f"Measuring loudness  {os.path.basename(info.path)}  (pass 1 of 2)")
+            self.log(f"    loudness pass 1: measuring for {self.s.audio_norm} LUFS")
+            self.start_proc(E.loudness_measure_command(self.ffmpeg, info, self.s))
+        else:
+            self.start_encode()
+
+    def start_encode(self):
+        info = self.infos[self.cur_row]
+        self.phase = "encode"
+        cmd = E.build_command(self.ffmpeg, info, self.s, self.cur_dst, self.cur_lut, self.cur_measured)
+        cmd[cmd.index("-n") if "-n" in cmd else cmd.index("-y")] = "-y"
         out_fps = info.fps if self.s.fps == "Source" else float(self.s.fps)
         self.graph.reset(out_fps)
-        self.set_status(row, "Starting…", "run", 0)
-        self.table.scrollToItem(self.table.item(row, COL_FILE))
+        self.set_status(self.cur_row, "Starting…", "run", 0)
         self.status_line.setText(f"Encoding  {os.path.basename(info.path)}")
-        self.log(f"\n>>> {info.path}\n    → {dst}")
+        self.start_proc(cmd)
+
+    def start_proc(self, cmd):
+        self.prog = {}
+        self.stderr_tail.clear()
         self.proc = QProcess(self)
         self.proc.setWorkingDirectory(self.workdir)
         self.proc.readyReadStandardOutput.connect(self.on_stdout)
@@ -2601,7 +2663,10 @@ class Main(QWidget):
         for line in data.splitlines():
             if line.strip():
                 self.stderr_tail.append(line)
-                self.log(line)
+                if getattr(self, "phase", "") == "measure":
+                    self.measure_err.append(line)
+                else:
+                    self.log(line)
 
     def update_progress(self):
         info = self.infos[self.cur_row]
@@ -2611,6 +2676,11 @@ class Main(QWidget):
             t = 0
         dur = info.duration or 1
         pct = max(0.0, min(1.0, t / dur))
+        if getattr(self, "phase", "") == "measure":
+            self.set_status(self.cur_row, f"Loudness {pct * 100:.0f}%", "run", pct)
+            self.table.viewport().update()
+            self.r_progress.set(f"{pct * 100:.0f}%", caption="Loudness pass")
+            return
         try:
             fps = float(self.prog.get("fps", "0") or 0)
         except ValueError:
@@ -2631,7 +2701,7 @@ class Main(QWidget):
         qeta = (dur - t + remaining_q) / speed if speed > 0 else -1
         self.set_status(self.cur_row, f"{pct * 100:.1f}%", "run", pct)
         self.table.viewport().update()
-        self.r_progress.set(f"{pct * 100:.1f}%")
+        self.r_progress.set(f"{pct * 100:.1f}%", caption="File progress")
         self.r_speed.set(f"{speed:.2f}×" if speed else "--",
                          caption=f"Speed  ·  {fps:.0f} fps" if fps else "Speed")
         self.r_eta.set(E.fmt_time(eta))
@@ -2647,6 +2717,16 @@ class Main(QWidget):
         row, dst = self.cur_row, self.cur_dst
         proc, self.proc = self.proc, None
         proc.deleteLater()
+        if getattr(self, "phase", "") == "measure" and not self.stop_flag and not self.skip_flag:
+            m = E.parse_loudnorm("\n".join(self.measure_err)) if code == 0 else None
+            self.cur_measured = m
+            if m:
+                self.log(f"    measured {m['input_i']} LUFS, true peak {m['input_tp']} dBTP, LRA {m['input_lra']}"
+                         f" → pass 2 (linear) to {self.s.audio_norm} LUFS")
+            else:
+                self.log("    loudness measurement unavailable (silent or unreadable audio) → single-pass loudnorm")
+            QTimer.singleShot(0, self.start_encode)
+            return
         elapsed = time.time() - self.cur_start
         ok = code == 0 and os.path.exists(dst) and os.path.getsize(dst) > 1024 \
             and not self.stop_flag and not self.skip_flag
@@ -2679,6 +2759,7 @@ class Main(QWidget):
     def finish_queue(self):
         keep_awake(False)
         self.proc = None
+        self.running = False
         self.start_btn.setText("START QUEUE")
         self.start_btn.set_style("lime")
         self.skip_btn.setEnabled(False)

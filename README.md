@@ -4,7 +4,7 @@ Batch-upscale a folder of SDR video to 4K and convert it to HDR10 for YouTube, w
 `dist\SI Upscale HDR.exe` is a single file you can copy anywhere.
 
 ## Needs
-- FFmpeg (with ffprobe). Found automatically from PATH or next to the EXE, or point to it with **FFmpeg…**.
+- FFmpeg 9.x recommended (with ffprobe). The Updates window installs FFmpeg 9.1 for you. Found automatically from PATH or next to the EXE, or point to it with **FFmpeg…**.
 - NVIDIA GPU for NVENC HEVC/AV1 (x265 CPU works without one). **GPU EWA** needs Vulkan (any recent NVIDIA/AMD driver).
 
 ## Use
@@ -20,6 +20,15 @@ Batch-upscale a folder of SDR video to 4K and convert it to HDR10 for YouTube, w
 
 NVENC: p7, multipass fullres, 32-frame lookahead, spatial and temporal AQ, CQ VBR, closed GOP at half the frame rate.
 x265 also writes mastering-display and MaxCLL/MaxFALL SEI.
+
+## Audio
+Audio is processed in this order: noise reduction → surround upmix → loudness.
+- **Noise:** afftdn noise reduction, Light / Medium / Strong (8 / 14 / 22 dB) with noise tracking.
+- **Surround:** *5.1* uses FFmpeg's spatial `surround` upmixer. *5.1 Hall* is the SurroundHall chain: dynaudnorm,
+  upmix, compressed and lifted fronts, dialogue-enhanced centre, doubled LFE, and delayed, low-passed, widened rears.
+  Both output AAC 5.1 at 512 kb/s or more. Sources that are already multichannel aren't upmixed again.
+- **Loudness:** two-pass EBU R128 `loudnorm`. Pass 1 measures, pass 2 applies a linear gain with true-peak limiting.
+  Targets: -14 LUFS (YouTube), -16 (web / podcast), -23 (broadcast).
 
 ## Updates
 The **Updates** button (and a check at startup, which you can turn off) looks at:

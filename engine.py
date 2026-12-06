@@ -142,6 +142,7 @@ class MediaInfo:
     color_range: str = ""
     has_audio: bool = False
     acodec: str = ""
+    channels: int = 0
     error: str = ""
 
     @property
@@ -167,7 +168,7 @@ def probe(ffprobe: str, path: str) -> MediaInfo:
     info = MediaInfo(path=path)
     try:
         r = run_quiet([ffprobe, "-v", "error", "-show_entries",
-                       "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
+                       "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,channels,"
                        "pix_fmt,color_space,color_transfer,color_primaries,color_range:format=duration",
                        "-of", "json", path], timeout=30)
         data = json.loads(r.stdout or "{}")
@@ -185,6 +186,7 @@ def probe(ffprobe: str, path: str) -> MediaInfo:
             elif s.get("codec_type") == "audio" and not info.has_audio:
                 info.has_audio = True
                 info.acodec = s.get("codec_name", "")
+                info.channels = int(s.get("channels") or 0)
         info.duration = float(data.get("format", {}).get("duration") or 0)
         if not info.width:
             info.error = "No video stream"
@@ -352,6 +354,31 @@ SCALERS = ["Lanczos", "Spline", "GPU EWA"]
 ENCODERS = ["NVENC HEVC", "NVENC AV1", "x265 CPU"]
 FPS_OPTS = ["Source", "30", "60"]
 FRAMING = ["Fit", "Pad 16:9", "Crop fill"]
+LOUDNESS = ["Off", "-14", "-16", "-23"]          # LUFS targets (YouTube / web / EBU R128)
+AUDIO_DENOISE = ["Off", "Light", "Medium", "Strong"]
+SURROUND = ["Stereo", "5.1", "5.1 Hall"]
+_AFFTDN_NR = {"Light": 8, "Medium": 14, "Strong": 22}
+
+# From "10_SurroundHall.bat" (Lee Erickson): normalise, upmix, compress + lift the fronts,
+# enhance dialogue in the centre, double the LFE, and push the rears back with a delay,
+# a 3 kHz low-pass and two wideners.
+HALL_CHAIN = (
+    # dynaudnorm window shortened from the default 31 x 500 ms (15.5 s of look-ahead, which stalls
+    # the muxer and progress) to 15 x 250 ms - same smoothing character, ~4 s latency.
+    "dynaudnorm=f=250:g=15[norm];[norm]surround=5.1[s_mix];"
+    "[s_mix]channelsplit=channel_layout=5.1[FL][FR][FC][LFE][BL][BR];"
+    "[FL]compand=attacks=0:points=-80/-80|-45/-45|-27/-21|-15/-15|0/-12|20/-12[FL_comp];"
+    "[FR]compand=attacks=0:points=-80/-80|-45/-45|-27/-21|-15/-15|0/-12|20/-12[FR_comp];"
+    "[FL_comp]volume=1.5[FL_final];[FR_comp]volume=1.5[FR_final];"
+    "[FC]dialoguenhance=original=0.1[FC_temp];[FC_temp]volume=1.2[FC_enhanced];"
+    "[LFE]volume=2.0[LFE_boosted];"
+    "[BL]volume=4.0,adelay=30S[BL_d];[BR]volume=4.0,adelay=30S[BR_d];"
+    "[BL_d][BR_d]join=inputs=2[bs_stereo];"
+    "[bs_stereo]lowpass=f=3000,extrastereo=m=3,stereowiden=delay=30:crossfeed=0.8:feedback=0.3[bs_wide];"
+    "[bs_wide]channelsplit=channel_layout=stereo[BL_final][BR_final];"
+    "[FL_final][FR_final][FC_enhanced][LFE_boosted][BL_final][BR_final]"
+    "join=inputs=6:channel_layout=5.1:map=0.0-FL|1.0-FR|2.0-FC|3.0-LFE|4.0-BL|5.0-BR"
+)
 
 
 @dataclass
@@ -369,6 +396,9 @@ class Settings:
     denoise: float = 2.0         # 0..10
     audio_copy: bool = False
     audio_kbps: int = 384
+    audio_norm: str = "Off"        # Off / -14 / -16 / -23 LUFS
+    audio_denoise: str = "Off"     # Off / Light / Medium / Strong
+    surround: str = "Stereo"       # Stereo / 5.1 / 5.1 Hall
     max_cll: int = 1000
     max_fall: int = 400
     skip_existing: bool = True
@@ -479,6 +509,8 @@ def build_filter(info: MediaInfo, s: Settings, lut_file: str | None) -> str:
 
     if s.hdr and lut_file:
         vf.append(f"lut3d=file={lut_file}:interp=tetrahedral")
+        # FFmpeg 9 takes colour tags from the frames: mark the LUT output as BT.2020 / PQ RGB.
+        vf.append("setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=gbr:range=pc")
 
     if mode == "pad":
         vf.append(f"pad={fw}:{fh}:(ow-iw)/2:(oh-ih)/2:color=black")
@@ -491,13 +523,78 @@ def build_filter(info: MediaInfo, s: Settings, lut_file: str | None) -> str:
     return ",".join(vf)
 
 
+def audio_processing(s: Settings) -> bool:
+    return s.audio_norm != "Off" or s.audio_denoise != "Off" or s.surround != "Stereo"
+
+
+def upmix_applies(info: MediaInfo, s: Settings) -> bool:
+    return s.surround != "Stereo" and info.channels <= 2
+
+
+def audio_prechain(info: MediaInfo, s: Settings) -> list[str]:
+    """Everything before loudness normalisation: denoise, then upmix."""
+    af = []
+    if s.audio_denoise in _AFFTDN_NR:
+        af.append(f"afftdn=nr={_AFFTDN_NR[s.audio_denoise]}:nf=-50:tn=1")
+    if upmix_applies(info, s):
+        af.append("aformat=channel_layouts=stereo")
+        af.append("surround=chl_out=5.1" if s.surround == "5.1" else HALL_CHAIN)
+    return af
+
+
+def _loudnorm_base(s: Settings) -> str:
+    tp = "-1.0" if s.audio_norm == "-14" else "-1.5"
+    lra = "11" if s.audio_norm != "-23" else "15"
+    return f"loudnorm=I={s.audio_norm}:TP={tp}:LRA={lra}"
+
+
+def audio_filter(info: MediaInfo, s: Settings, measured: dict | None = None) -> str | None:
+    af = audio_prechain(info, s)
+    if s.audio_norm != "Off":
+        ln = _loudnorm_base(s)
+        if measured:
+            ln += (f":measured_I={measured['input_i']}:measured_TP={measured['input_tp']}"
+                   f":measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}"
+                   f":offset={measured['target_offset']}:linear=true")
+        af += [ln, "aresample=48000"]
+    return ",".join(af) if af else None
+
+
+def loudness_measure_command(ffmpeg: str, info: MediaInfo, s: Settings) -> list[str]:
+    """Pass 1 of two-pass loudnorm: analyse the processed audio, print JSON."""
+    af = audio_prechain(info, s) + [_loudnorm_base(s) + ":print_format=json"]
+    return [ffmpeg, "-hide_banner", "-nostdin", "-i", info.path, "-map", "0:a:0", "-vn", "-sn", "-dn",
+            "-af", ",".join(af), "-progress", "pipe:1", "-nostats", "-f", "null", "-"]
+
+
+def parse_loudnorm(stderr_text: str) -> dict | None:
+    i = stderr_text.rfind("{")
+    j = stderr_text.rfind("}")
+    if i < 0 or j < i:
+        return None
+    try:
+        d = json.loads(stderr_text[i:j + 1])
+    except ValueError:
+        return None
+    keys = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+    if not all(k in d for k in keys):
+        return None
+    try:
+        if float(d["input_i"]) < -70:   # silence: loudnorm can't do anything useful
+            return None
+    except ValueError:
+        return None
+    return {k: d[k] for k in keys}
+
+
 def build_command(ffmpeg: str, info: MediaInfo, s: Settings, dst: str,
-                  lut_file: str | None) -> list[str]:
+                  lut_file: str | None, measured: dict | None = None) -> list[str]:
     hdr = s.hdr and bool(lut_file)
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y" if not s.skip_existing else "-n"]
     if s.scaler == "GPU EWA":
         cmd += ["-init_hw_device", "vulkan"]
-    cmd += ["-i", info.path, "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn",
+    process_audio = info.has_audio and audio_processing(s)
+    cmd += ["-i", info.path, "-map", "0:v:0", "-map", "0:a:0?" if process_audio else "0:a?", "-sn", "-dn",
             "-map_metadata", "0", "-vf", build_filter(info, s, lut_file if hdr else None)]
 
     out_fps = info.fps if s.fps == "Source" else float(s.fps)
@@ -551,7 +648,12 @@ def build_command(ffmpeg: str, info: MediaInfo, s: Settings, dst: str,
                 "-colorspace", "bt709", "-color_range", "tv"]
 
     if info.has_audio:
-        if s.audio_copy and info.acodec in ("aac", "mp3", "ac3", "eac3", "alac", "opus", "flac"):
+        af = audio_filter(info, s, measured) if process_audio else None
+        if af:
+            five_one = upmix_applies(info, s) or info.channels >= 6
+            kbps = max(s.audio_kbps, 512) if five_one else s.audio_kbps
+            cmd += ["-af", af, "-c:a", "aac", "-b:a", f"{kbps}k", "-ar", "48000"]
+        elif s.audio_copy and info.acodec in ("aac", "mp3", "ac3", "eac3", "alac", "opus", "flac"):
             cmd += ["-c:a", "copy"]
         else:
             cmd += ["-c:a", "aac", "-b:a", f"{s.audio_kbps}k", "-ar", "48000"]
