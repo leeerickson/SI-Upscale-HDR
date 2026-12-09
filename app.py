@@ -16,9 +16,9 @@ import time
 from collections import deque
 
 from PySide6.QtCore import (Qt, QRectF, QPointF, QSize, QTimer, QThread, Signal, QSettings,
-                            QProcess, QUrl, QRect)
+                            QProcess, QUrl, QRect, QEventLoop)
 from PySide6.QtGui import (QPainter, QColor, QLinearGradient, QRadialGradient, QPen, QBrush,
-                           QFont, QFontMetrics, QPainterPath, QPixmap, QImage, QIcon,
+                           QFont, QFontMetrics, QFontMetricsF, QPainterPath, QPixmap, QImage, QIcon,
                            QDesktopServices, QConicalGradient, QAction, QGuiApplication)
 from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout,
                                QLabel, QPushButton, QComboBox, QFileDialog, QTableWidget,
@@ -33,7 +33,7 @@ from silicense import LicenseManager
 from silicense_qt import LicenseDialog, enforce
 
 APP_NAME = "SI Upscale HDR"
-VERSION = "v1.3.1"
+VERSION = "v1.3.2"
 
 # --------------------------------------------------------------------------
 # Registration  (codes come from the SI License Manager WordPress plugin)
@@ -1960,21 +1960,229 @@ class UpdateDialog(QWidget):
 
 
 # --------------------------------------------------------------------------
+# Startup splash
+# --------------------------------------------------------------------------
+class Splash(QWidget):
+    """Frameless start-up card: logo, overall percentage and a checklist of start-up items."""
+    STEPS = [("settings", "Loading settings"), ("license", "Checking license"),
+             ("ffmpeg", "Locating FFmpeg"), ("ui", "Building interface"), ("luts", "Loading LUTs"),
+             ("restore", "Restoring last session"), ("caps", "Checking NVENC, x265 and GPU scaler")]
+
+    def __init__(self):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.SplashScreen
+                         | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setWindowIcon(make_icon())
+        self.setWindowTitle(APP_NAME)
+        self.setFixedSize(600, 380)
+        self.state = {k: "wait" for k, _ in self.STEPS}   # wait / run / ok / warn
+        self.note = {}
+        self.text = "Starting…"
+        self.pct = 0.0        # target
+        self.shown = 0.0      # eased value on screen
+        self._t0 = time.monotonic()
+        self.anim = QTimer(self, interval=16, timeout=self._tick)
+        self.anim.start()
+        scr = QApplication.primaryScreen()
+        if scr:
+            g = scr.availableGeometry()
+            self.move(g.center().x() - self.width() // 2, g.center().y() - self.height() // 2)
+
+    def _tick(self):
+        if abs(self.pct - self.shown) > 0.05:
+            self.shown += (self.pct - self.shown) * 0.18
+        self.update()
+
+    def step(self, key, pct=None, text=None, state="run", note=""):
+        """Mark `key` with `state`; any other item still running is marked done."""
+        for k, s in self.state.items():
+            if s == "run" and k != key:
+                self.state[k] = "ok"
+        self.state[key] = state
+        if note:
+            self.note[key] = note
+        if pct is not None:
+            self.pct = max(self.pct, float(pct))
+        label = dict(self.STEPS)[key]
+        self.text = text or (label + "…" if state == "run" else label + (f" — {note}" if note else " — done"))
+        self.pump()
+
+    def pump(self, ms=0):
+        end = time.monotonic() + ms / 1000
+        while True:
+            QApplication.processEvents()
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.008)
+
+    def finish(self):
+        for k, s in self.state.items():
+            if s in ("run", "wait"):
+                self.state[k] = "ok"
+        self.pct = 100
+        self.text = "Ready"
+        t = time.monotonic()
+        while self.shown < 99.5 and time.monotonic() - t < 0.8:
+            self.pump(16)
+        self.shown = 100
+        self.pump(250)
+        self.anim.stop()
+        self.close()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(8, 8, -8, -8)
+        # drop shadow
+        for i in range(8, 0, -2):
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 10))
+            p.drawRoundedRect(r.adjusted(-i, -i + 3, i, i + 3), 18 + i, 18 + i)
+        path = QPainterPath()
+        path.addRoundedRect(r, 18, 18)
+        p.save()
+        p.setClipPath(path)
+        g = QLinearGradient(r.topLeft(), r.bottomLeft())
+        g.setColorAt(0, C_BG_TOP)
+        g.setColorAt(1, C_BG_BOT)
+        p.fillRect(r, g)
+        for cx, cy, rad, col in ((0.08, 0.0, 0.6, rgba(C_BLUE, 60)), (1.0, 0.45, 0.55, rgba(C_PURPLE, 45)),
+                                 (0.45, 1.1, 0.5, rgba(C_CYAN2, 30))):
+            rg = QRadialGradient(QPointF(r.x() + r.width() * cx, r.y() + r.height() * cy), r.width() * rad)
+            rg.setColorAt(0, col)
+            rg.setColorAt(1, rgba(col, 0))
+            p.fillRect(r, rg)
+        p.restore()
+        p.setPen(QPen(C_EDGE, 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, 18, 18)
+
+        # header: logo + title
+        x0, y0 = r.x() + 30, r.y() + 26
+        paint_logo(p, QRectF(x0, y0, 70, 70))
+        p.setPen(C_TEXT)
+        p.setFont(font(21, QFont.Weight.Bold))
+        p.drawText(QRectF(x0 + 88, y0 + 4, 380, 34), Qt.AlignmentFlag.AlignVCenter, APP_NAME)
+        p.setPen(C_MUTED)
+        p.setFont(font(9.5))
+        p.drawText(QRectF(x0 + 89, y0 + 38, 380, 20), Qt.AlignmentFlag.AlignVCenter,
+                   f"{VERSION}   ·   SDR → 4K HDR10   ·   by Streaming Idiot")
+
+        # big percentage, top right
+        p.setPen(C_CYAN)
+        p.setFont(font(26, QFont.Weight.Bold))
+        p.drawText(QRectF(r.right() - 160, y0 + 4, 130, 40),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{int(round(self.shown))}%")
+        p.setPen(C_DIM)
+        p.setFont(font(8, QFont.Weight.DemiBold, 1.2))
+        p.drawText(QRectF(r.right() - 160, y0 + 44, 130, 16),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "LOADED")
+
+        # checklist, two columns
+        top = y0 + 96
+        colw = (r.width() - 60) / 2
+        for i, (k, label) in enumerate(self.STEPS):
+            cx = x0 + (i % 2) * colw
+            cy = top + (i // 2) * 30
+            st = self.state[k]
+            dot = QPointF(cx + 9, cy + 11)
+            if st == "ok":
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(rgba(C_GREEN, 40))
+                p.drawEllipse(dot, 9, 9)
+                p.setPen(QPen(C_GREEN, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                tick = QPainterPath()
+                tick.moveTo(dot.x() - 4, dot.y())
+                tick.lineTo(dot.x() - 1, dot.y() + 3.5)
+                tick.lineTo(dot.x() + 4.5, dot.y() - 3.5)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(tick)
+            elif st == "warn":
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(rgba(C_ORANGE, 45))
+                p.drawEllipse(dot, 9, 9)
+                p.setPen(QPen(C_ORANGE, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(dot.x(), dot.y() - 4.5), QPointF(dot.x(), dot.y() + 1))
+                p.drawPoint(QPointF(dot.x(), dot.y() + 4.5))
+            elif st == "run":
+                p.setPen(QPen(rgba(C_CYAN, 50), 2.2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(dot, 7.5, 7.5)
+                ang = int(((time.monotonic() - self._t0) * 360 * 1.4) % 360)
+                p.setPen(QPen(C_CYAN, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawArc(QRectF(dot.x() - 7.5, dot.y() - 7.5, 15, 15), -ang * 16, 110 * 16)
+            else:
+                p.setPen(QPen(C_DIM, 1.4))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(dot, 6.5, 6.5)
+            p.setPen({"ok": C_TEXT, "warn": C_ORANGE, "run": C_CYAN}.get(st, C_DIM))
+            p.setFont(font(9.5, QFont.Weight.DemiBold if st == "run" else QFont.Weight.Normal))
+            txt = label + (f" — {self.note[k]}" if k in self.note else "")
+            w_item = colw * 2 if (i % 2 == 0 and i == len(self.STEPS) - 1) else colw   # lone last item spans
+            fm = QFontMetricsF(p.font())
+            txt = fm.elidedText(txt, Qt.TextElideMode.ElideRight, w_item - 34)
+            p.drawText(QRectF(cx + 26, cy, w_item - 30, 22), Qt.AlignmentFlag.AlignVCenter, txt)
+
+        # progress bar
+        by = r.bottom() - 62
+        bar = QRectF(x0, by, r.width() - 60, 10)
+        p.setPen(QPen(C_EDGE, 1))
+        p.setBrush(C_DISPLAY)
+        p.drawRoundedRect(bar, 5, 5)
+        fill = QRectF(bar.x(), bar.y(), max(10.0, bar.width() * self.shown / 100), bar.height())
+        bg = QLinearGradient(bar.topLeft(), bar.topRight())
+        bg.setColorAt(0, QColor("#5ee3ff"))
+        bg.setColorAt(0.55, QColor("#5b7cff"))
+        bg.setColorAt(1, QColor("#9a5cff"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(fill, 5, 5)
+        # moving sheen
+        sx = bar.x() + ((time.monotonic() - self._t0) * 260) % (bar.width() + 120) - 60
+        sh = QLinearGradient(QPointF(sx - 40, 0), QPointF(sx + 40, 0))
+        sh.setColorAt(0, QColor(255, 255, 255, 0))
+        sh.setColorAt(0.5, QColor(255, 255, 255, 80))
+        sh.setColorAt(1, QColor(255, 255, 255, 0))
+        p.setBrush(sh)
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(fill, 5, 5)
+        p.setClipPath(clip)
+        p.drawRect(fill)
+        p.restore()
+
+        # status line
+        p.setPen(C_MUTED)
+        p.setFont(font(9))
+        p.drawText(QRectF(x0, by + 18, bar.width() - 80, 22), Qt.AlignmentFlag.AlignVCenter, self.text)
+        p.setPen(C_DIM)
+        p.drawText(QRectF(x0, by + 18, bar.width(), 22),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                   f"{sum(s in ('ok', 'warn') for s in self.state.values())} of {len(self.STEPS)} checked")
+
+
+# --------------------------------------------------------------------------
 # Main window
 # --------------------------------------------------------------------------
 COL_CHK, COL_FILE, COL_SRC, COL_FPS, COL_LEN, COL_OUT, COL_STATUS = range(7)
 
 
 class Main(QWidget):
-    def __init__(self):
+    def __init__(self, splash: "Splash | None" = None):
         super().__init__()
+        step = splash.step if splash else (lambda *a, **k: None)
         self.setWindowTitle(f"{APP_NAME} — by Streaming Idiot")
         self.setWindowIcon(make_icon())
         self.setAcceptDrops(True)
         self.qs = QSettings("StreamingIdiot", "SIUpscaleHDR")
         self.s = E.Settings.from_dict(json.loads(self.qs.value("settings", "{}") or "{}"))
         self.extra_luts = json.loads(self.qs.value("extra_luts", "[]") or "[]")
+        step("ffmpeg", 32)
         self.ffmpeg, self.ffprobe = E.find_ffmpeg(self.qs.value("ffmpeg", "") or None)
+        if self.ffmpeg:
+            step("ffmpeg", 40, state="ok", note="found")
+        else:
+            step("ffmpeg", 40, state="warn", note="not found")
         self.caps = E.Capabilities()
         self.infos: list[E.MediaInfo] = []
         self.probe_worker = None
@@ -2004,21 +2212,27 @@ class Main(QWidget):
         self.analysis_req = 0
         self.analysis_key = None
 
+        step("ui", 46)
         self.build_ui()
+        step("luts", 68)
         self.load_luts()
         self.apply_settings_to_ui()
+        step("restore", 76)
         self.restore_paths()
         self.resize(1440, 960)
         geo = self.qs.value("geometry")
         if geo:
             self.restoreGeometry(geo)
         self.set_view(self.qs.value("view", "Simple"))
+        self.cap_worker = None
         if self.ffmpeg:
+            step("caps", 82)
             self.status_line.setText("Checking FFmpeg, NVENC and GPU scaler…")
             self.cap_worker = CapWorker(self.ffmpeg)
             self.cap_worker.done.connect(self.on_caps)
             self.cap_worker.start()
         else:
+            step("caps", 95, state="warn", note="needs FFmpeg")
             self.status_line.setText("FFmpeg not found. Click “Updates” to download it, or “FFmpeg…” to locate it.")
             self.status_line.setStyleSheet(f"color:{C_RED.name()}")
             QTimer.singleShot(1200, lambda: self.open_updates(check=True))
@@ -3524,11 +3738,40 @@ def main():
                       f"LicenseDialog QPushButton:hover, RequestDialog QPushButton:hover{{background:#403f7c}}"
                       f"LicenseDialog QPushButton:default, RequestDialog QPushButton:default{{background:#86d33a;"
                       f"color:#132209;border-color:#c9f25e}}")
+    splash = Splash()
+    splash.show()
+    splash.step("settings", 4)
+    splash.pump(120)
     # 30-day trial, then a registration code is required
-    if enforce(LIC, APP_NAME) is None:
+    splash.step("license", 14)
+    if not LIC.status().licensed:
+        splash.hide()          # the registration dialog shows instead
+    st = enforce(LIC, APP_NAME)
+    if st is None:
         sys.exit(0)
-    w = Main()
+    splash.show()
+    splash.step("license", 24, state="ok",
+                note=(st.tier_name or "registered") if st.licensed else
+                (f"trial, {st.days_left} days left" if st.state == "trial" else "limited"))
+    w = Main(splash)
+    # wait (up to 12 s) for the NVENC / GPU check so the window opens fully ready
+    if w.cap_worker is not None and w.cap_worker.isRunning():
+        loop = QEventLoop()
+        w.cap_worker.finished.connect(loop.quit)
+        QTimer.singleShot(12000, loop.quit)
+        if w.cap_worker.isRunning():
+            loop.exec()
+        app.processEvents()   # deliver on_caps
+        if w.cap_worker.isFinished():
+            c = w.caps
+            splash.step("caps", 96, state="ok" if (c.nvenc_hevc or c.x265) else "warn",
+                        note=c.gpu_name or ("NVENC ready" if c.nvenc_hevc else "CPU only"))
+        else:
+            splash.step("caps", 96, state="warn", note="still running")
+    splash.finish()
     w.show()
+    w.raise_()
+    w.activateWindow()
     # command-line: folder or files
     args = [a for a in sys.argv[1:] if os.path.exists(a)]
     if args:
