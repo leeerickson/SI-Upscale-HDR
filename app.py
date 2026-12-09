@@ -33,7 +33,7 @@ from silicense import LicenseManager
 from silicense_qt import LicenseDialog, enforce
 
 APP_NAME = "SI Upscale HDR"
-VERSION = "v1.3.2"
+VERSION = "v1.4"
 
 # --------------------------------------------------------------------------
 # Registration  (codes come from the SI License Manager WordPress plugin)
@@ -1154,7 +1154,15 @@ class AnalysisWorker(QThread):
             txt = f"sv_{self.req_id}_{mode.replace(' ', '').replace('.', '')}.txt"
             res = {"labels": E.analysis_labels(self.info, mode), "rms": [], "peak": [], "eb": {}, "error": ""}
             try:
-                r = subprocess.run(E.analysis_command(self.ffmpeg, self.info, self.s, mode, txt),
+                measured = None
+                if mode != "Original" and self.s.audio_norm == "Normalize":
+                    s2 = E.analysis_settings(self.s, mode)
+                    m = subprocess.run(E.loudness_measure_command(self.ffmpeg, self.info, s2,
+                                                                  E.analysis_excerpt(self.info)),
+                                       capture_output=True, text=True, cwd=self.workdir, timeout=180,
+                                       creationflags=E.CREATE_NO_WINDOW, encoding="utf-8", errors="replace")
+                    measured = E.parse_measure(s2, m.stderr)
+                r = subprocess.run(E.analysis_command(self.ffmpeg, self.info, self.s, mode, txt, measured),
                                    capture_output=True, text=True, cwd=self.workdir, timeout=180,
                                    creationflags=E.CREATE_NO_WINDOW, encoding="utf-8", errors="replace")
                 path = os.path.join(self.workdir, txt)
@@ -2548,7 +2556,16 @@ class Main(QWidget):
                                   "light" if v <= 2.5 else "medium" if v <= 5.5 else "strong"),
                               tip="hqdn3d spatial+temporal denoise before scaling, so noise isn't\n"
                                   "upscaled and sharpened. 1-3 for clean footage, 5+ for old video.")
-        for k in (self.k_quality, self.k_sharpen, self.k_denoise):
+        self.k_blur = Knob("Motion blur", 0, 1, self.s.motion_blur, 0.05, big=True, accent=C_PINK,
+                           fmt=lambda v: "Off" if v < 0.01 else f"{v * 100:.0f}%  ·  " + (
+                               "subtle" if v <= 0.25 else "natural" if v <= 0.55 else "film" if v <= 0.8
+                               else "heavy"),
+                           tip="Real motion blur, like a slower camera shutter: each output frame is built from\n"
+                               "4 sub-frames along the motion and blended, so moving things smear in the\n"
+                               "direction they move while still areas stay sharp. 100% = 360° shutter.\n"
+                               "With Interpolate = Motion the sub-frames are motion-compensated (best, slow);\n"
+                               "Blend makes them by cross-fading (fast, can ghost). The Preview shows it.")
+        for k in (self.k_quality, self.k_sharpen, self.k_denoise, self.k_blur):
             k.valueChanged.connect(self.on_control)
             vrow.addWidget(k)
         vrow.addSpacing(14)
@@ -2582,13 +2599,24 @@ class Main(QWidget):
             "NVENC HEVC": "NVIDIA HEVC Main10, p7 + multipass + lookahead + AQ. Fast and excellent.",
             "NVENC AV1": "NVIDIA AV1 10-bit (RTX 40/50). Smaller files at the same quality.",
             "x265 CPU": "libx265 Main10 with full HDR10 mastering-display metadata. Slowest, archival."})
-        self.seg_fps = Segmented(E.FPS_OPTS, tips={"Source": "Keep the original frame rate.",
-                                                   "60": "Convert to 60 fps (frame duplication, no interpolation)."})
+        self.seg_fps = Segmented(E.FPS_OPTS, tips={
+            "Source": "Keep the original frame rate.",
+            "30": "Convert to 30 fps (29.97 for NTSC sources).",
+            "60": "Convert to 60 fps (59.94 for NTSC sources). New in-between frames are made\n"
+                  "with the Interpolate method — Motion gives true smooth motion."})
+        self.seg_interp = Segmented(E.INTERP, tips={
+            "Motion": "Motion-compensated interpolation: estimates how every block moves between frames\n"
+                      "and draws new frames along those paths (bidirectional search, overlapped blocks,\n"
+                      "scene-cut detection so cuts are never morphed). Smoothest result, but CPU-heavy:\n"
+                      "roughly 0.4× realtime for SD and 0.07× for 1080p sources.",
+            "Blend": "Cross-fade neighbouring frames. Very fast, but fast motion can look doubled.",
+            "Repeat": "Repeat frames (no new images). Fastest; motion cadence stays as it was."})
         seg_row(vgrid, 0, 0, "Resolution", self.seg_res)
         seg_row(vgrid, 1, 0, "Framing", self.seg_frame)
         seg_row(vgrid, 2, 0, "Scaler", self.seg_scaler)
         seg_row(vgrid, 0, 1, "Encoder", self.seg_enc)
         seg_row(vgrid, 1, 1, "Frame rate", self.seg_fps)
+        seg_row(vgrid, 2, 1, "Interpolate", self.seg_interp)
         vrow.addLayout(vgrid)
         vrow.addStretch(1)
         vsec.lay.addLayout(vrow)
@@ -2628,6 +2656,8 @@ class Main(QWidget):
         agrid = make_grid()
         self.seg_loud = Segmented(E.LOUDNESS, small=True, tips={
             "Off": "Leave the level alone.",
+            "Normalize": "Peak normalise: measure the loudest sample, then raise or lower the whole track\n"
+                         "so it peaks at -1 dBFS. One fixed gain — dynamics are untouched.",
             "-14": "-14 LUFS, true peak -1 dB: YouTube / Spotify playback level.",
             "-16": "-16 LUFS, true peak -1.5 dB: web and podcast standard (your normalize script).",
             "-23": "-23 LUFS: EBU R128 broadcast."})
@@ -2742,6 +2772,7 @@ class Main(QWidget):
         self.k_quality.setValue(s.quality, False)
         self.k_sharpen.setValue(s.sharpen, False)
         self.k_denoise.setValue(s.denoise, False)
+        self.k_blur.setValue(s.motion_blur, False)
         self.k_preset.setValue(s.nv_preset, False)
         self.k_audio.setValue(s.audio_kbps, False)
         self.k_cll.setValue(s.max_cll, False)
@@ -2751,6 +2782,7 @@ class Main(QWidget):
         self.seg_scaler.set_current(s.scaler)
         self.seg_enc.set_current(s.encoder)
         self.seg_fps.set_current(s.fps)
+        self.seg_interp.set_current(s.interp)
         self.seg_x265.set_current(s.x265_preset)
         self.seg_loud.set_current(s.audio_norm)
         self.seg_adn.set_current(s.audio_denoise)
@@ -2767,6 +2799,7 @@ class Main(QWidget):
         s.quality = int(self.k_quality.value())
         s.sharpen = float(self.k_sharpen.value())
         s.denoise = float(self.k_denoise.value())
+        s.motion_blur = round(float(self.k_blur.value()), 2)
         s.nv_preset = int(self.k_preset.value())
         s.audio_kbps = int(self.k_audio.value())
         s.max_cll = int(self.k_cll.value())
@@ -2776,6 +2809,7 @@ class Main(QWidget):
         s.scaler = self.seg_scaler.current
         s.encoder = self.seg_enc.current
         s.fps = self.seg_fps.current
+        s.interp = self.seg_interp.current
         s.x265_preset = self.seg_x265.current
         s.audio_norm = self.seg_loud.current
         s.audio_denoise = self.seg_adn.current
@@ -3189,8 +3223,15 @@ class Main(QWidget):
         f = w / info.width if info.width else 1
         extra = {"pad": f"  +  bars to {fw}×{fh}", "crop": f"  →  crop to {fw}×{fh}", "fit": "", "none": ""}[mode]
         hdr = "HDR10 PQ · BT.2020" if self.s.hdr else "SDR · BT.709"
+        blur, up = E.motion_applies(info, self.s)
+        motion = ""
+        if up or self.s.fps != "Source":
+            how = {"Motion": "motion-interpolated", "Blend": "blended", "Repeat": "repeated"}[self.s.interp]                 if up else "converted"
+            motion += f"   ·   {info.fps:.3g} → {E.out_fps(info, self.s):.3g} fps {how}"
+        if blur:
+            motion += f"   ·   motion blur {self.s.motion_blur * 100:.0f}%"
         self.geom_line.setText(f"{info.width}×{info.height}  →  {w}×{h}  ({f:.2f}×, {self.s.scaler}){extra}"
-                               f"   ·   {hdr}   ·   {self.s.encoder}")
+                               f"   ·   {hdr}   ·   {self.s.encoder}{motion}")
 
     def update_command_view(self):
         info = self.selected_info()
@@ -3280,7 +3321,9 @@ class Main(QWidget):
                 pr.kill()
         self.preview_procs = []
         t = min(max(info.duration * 0.3, 0), max(info.duration - 0.5, 0))
-        self.preview.set_message("Rendering preview…")
+        blur, up = E.motion_applies(info, self.s)
+        motion_cost = (blur or up) and self.s.interp == "Motion"
+        self.preview.set_message("Rendering motion preview… (a few seconds)" if motion_cost else "Rendering preview…")
         lut = self.lut_for_ffmpeg()
         stamp = str(int(time.time() * 1000))
         bpath = os.path.join(self.workdir, f"prev_b_{stamp}.png")
@@ -3298,6 +3341,10 @@ class Main(QWidget):
                 self.preview.set_message("Couldn't decode a frame from this file.")
                 return
             lab = (f"AFTER  ·  {self.current_lut().name.upper()}" if lut else "AFTER  ·  SHARPENED")
+            if blur:
+                lab += f"  ·  MOTION BLUR {self.s.motion_blur * 100:.0f}%"
+            elif up:
+                lab += f"  ·  NEW {E.out_fps(info, self.s):.0f} FPS FRAME"
             self.preview.set_images(b, a if a and not a.isNull() else None, lab,
                                     f"Frame at {E.fmt_time(t)}  ·  "
                                     + ("HDR grade tone-mapped for this SDR screen — drag the divider"
@@ -3308,7 +3355,7 @@ class Main(QWidget):
                 except OSError:
                     pass
 
-        no_sharp = E.Settings(**{**self.s.to_dict(), "sharpen": 0})
+        no_sharp = E.Settings(**{**self.s.to_dict(), "sharpen": 0, "motion_blur": 0.0, "fps": "Source"})
         for cmd, out in ((E.preview_command(self.ffmpeg, info, no_sharp, None, bpath, t), bpath),
                          (E.preview_command(self.ffmpeg, info, self.s, lut, apath, t), apath)):
             pr = QProcess(self)
@@ -3358,7 +3405,7 @@ class Main(QWidget):
         self.start_btn.set_style("red")
         self.skip_btn.setEnabled(True)
         for w in (self.seg_res, self.seg_frame, self.seg_scaler, self.seg_enc, self.seg_fps, self.hdr_t,
-                  self.lut_combo, self.preset_combo, self.recursive_t):
+                  self.seg_interp, self.k_blur, self.lut_combo, self.preset_combo, self.recursive_t):
             w.setEnabled(False)
         keep_awake(True)
         self.log(f"=== Queue started  {time.strftime('%H:%M:%S')}  ·  {len(rows)} file(s)  ·  output: {out}")
@@ -3400,9 +3447,12 @@ class Main(QWidget):
         if info.has_audio and self.s.audio_norm != "Off":
             self.phase = "measure"
             self.measure_err = []
-            self.set_status(row, "Loudness…", "run", 0)
-            self.status_line.setText(f"Measuring loudness  {os.path.basename(info.path)}  (pass 1 of 2)")
-            self.log(f"    loudness pass 1: measuring for {self.s.audio_norm} LUFS")
+            peak = self.s.audio_norm == "Normalize"
+            self.set_status(row, "Peak…" if peak else "Loudness…", "run", 0)
+            self.status_line.setText(f"Measuring {'peak level' if peak else 'loudness'}  "
+                                     f"{os.path.basename(info.path)}  (pass 1 of 2)")
+            self.log("    normalize pass 1: measuring the peak level" if peak else
+                     f"    loudness pass 1: measuring for {self.s.audio_norm} LUFS")
             self.start_proc(E.loudness_measure_command(self.ffmpeg, info, self.s))
         else:
             self.start_encode()
@@ -3412,8 +3462,7 @@ class Main(QWidget):
         self.phase = "encode"
         cmd = E.build_command(self.ffmpeg, info, self.s, self.cur_dst, self.cur_lut, self.cur_measured)
         cmd[cmd.index("-n") if "-n" in cmd else cmd.index("-y")] = "-y"
-        out_fps = info.fps if self.s.fps == "Source" else float(self.s.fps)
-        self.graph.reset(out_fps)
+        self.graph.reset(E.out_fps(info, self.s))
         self.set_status(self.cur_row, "Starting…", "run", 0)
         self.status_line.setText(f"Encoding  {os.path.basename(info.path)}")
         self.start_proc(cmd)
@@ -3508,13 +3557,18 @@ class Main(QWidget):
         proc, self.proc = self.proc, None
         proc.deleteLater()
         if getattr(self, "phase", "") == "measure" and not self.stop_flag and not self.skip_flag:
-            m = E.parse_loudnorm("\n".join(self.measure_err)) if code == 0 else None
+            m = E.parse_measure(self.s, "\n".join(self.measure_err)) if code == 0 else None
             self.cur_measured = m
-            if m:
+            if m and "peak" in m:
+                self.log(f"    peak {m['peak']:.1f} dBFS → pass 2: {E.NORMALIZE_PEAK - m['peak']:+.1f} dB "
+                         f"to peak at {E.NORMALIZE_PEAK:.0f} dBFS")
+            elif m:
                 self.log(f"    measured {m['input_i']} LUFS, true peak {m['input_tp']} dBTP, LRA {m['input_lra']}"
                          f" → pass 2 (linear) to {self.s.audio_norm} LUFS")
             else:
-                self.log("    loudness measurement unavailable (silent or unreadable audio) → single-pass loudnorm")
+                self.log("    level measurement unavailable (silent or unreadable audio) → "
+                         + ("limiter at the -1 dBFS ceiling" if self.s.audio_norm == "Normalize"
+                            else "single-pass loudnorm"))
             QTimer.singleShot(0, self.start_encode)
             return
         elapsed = time.time() - self.cur_start
@@ -3554,7 +3608,7 @@ class Main(QWidget):
         self.start_btn.set_style("lime")
         self.skip_btn.setEnabled(False)
         for w in (self.seg_res, self.seg_frame, self.seg_scaler, self.seg_enc, self.seg_fps, self.hdr_t,
-                  self.lut_combo, self.preset_combo, self.recursive_t):
+                  self.seg_interp, self.k_blur, self.lut_combo, self.preset_combo, self.recursive_t):
             w.setEnabled(True)
         self.refresh_dependent()
         self.setWindowTitle(f"{APP_NAME} — by Streaming Idiot")

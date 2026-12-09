@@ -15,11 +15,26 @@ Batch-upscale a folder of SDR video to 4K and convert it to HDR10 for YouTube, w
 4. Pick a preset, or fine-tune the **VIDEO** and **AUDIO** sections, and press **START QUEUE**.
 
 ## Pipeline (per file)
-`fps → colour tag (BT.709/601) → hqdn3d denoise → scale to target in 16-bit RGB (Lanczos / Spline / libplacebo EWA)
+`colour tag (BT.709/601) → hqdn3d denoise → frame rate / motion blur → scale to target in 16-bit RGB (Lanczos / Spline / libplacebo EWA)
 → CAS sharpen → 3D LUT (tetrahedral) → pad/crop → BT.2020nc 4:2:0 10-bit → NVENC/x265 → HDR10 VUI flags`
 
 NVENC: p7, multipass fullres, 32-frame lookahead, spatial and temporal AQ, CQ VBR, closed GOP at half the frame rate.
 x265 also writes mastering-display and MaxCLL/MaxFALL SEI.
+
+## Motion
+Frame-rate changes and motion blur run at source resolution, after denoise and before the upscale.
+- **Frame rate → 60 (or 30):** NTSC sources go to 59.94 / 29.97 so the new rate is an exact multiple.
+  **Interpolate** picks how new frames are made:
+  - *Motion*: motion-compensated interpolation (`minterpolate` MCI with overlapped-block compensation,
+    bidirectional search, variable-size blocks and scene-cut detection). Smoothest, but CPU-heavy:
+    roughly 0.4× realtime for SD sources and 0.07× for 1080p.
+  - *Blend*: cross-fades neighbouring frames. Fast, but fast motion can look doubled.
+  - *Repeat*: repeats frames.
+- **Motion blur dial:** a synthetic shutter. Each output frame is built from 4 sub-frames along the motion,
+  blended with a shutter centred on the frame (`tmix`). 100% = 360° shutter. With *Motion* the sub-frames are
+  motion-compensated; with *Blend* they're cross-fades (much faster, can ghost).
+- The **Preview** renders the motion too: the after-image shows the blurred frame, or a newly created
+  in-between frame when the frame rate goes up.
 
 ## Audio
 Audio is processed in this order: noise reduction → surround upmix → loudness.
@@ -27,8 +42,10 @@ Audio is processed in this order: noise reduction → surround upmix → loudnes
 - **Surround:** *5.1* uses FFmpeg's spatial `surround` upmixer. *5.1 Hall* is the SurroundHall chain: dynaudnorm,
   upmix, compressed and lifted fronts, dialogue-enhanced centre, doubled LFE, and delayed, low-passed, widened rears.
   Both output AAC 5.1 at 512 kb/s or more. Sources that are already multichannel aren't upmixed again.
-- **Loudness:** two-pass EBU R128 `loudnorm`. Pass 1 measures, pass 2 applies a linear gain with true-peak limiting.
-  Targets: -14 LUFS (YouTube), -16 (web / podcast), -23 (broadcast).
+- **Loudness:** *Normalize* is a two-pass peak normalise: pass 1 finds the loudest sample, pass 2 applies one fixed
+  gain so it peaks at -1 dBFS (dynamics untouched). The LUFS targets use two-pass EBU R128 `loudnorm`: pass 1
+  measures, pass 2 applies a linear gain with true-peak limiting. Targets: -14 LUFS (YouTube), -16 (web / podcast),
+  -23 (broadcast).
 
 ### Surround view
 The **Surround** tab (or **See it ›** in the AUDIO section) shows what each mode does to the selected file's audio.

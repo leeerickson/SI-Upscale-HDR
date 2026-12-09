@@ -353,8 +353,10 @@ RESOLUTIONS = {"4K UHD": (3840, 2160), "1440p": (2560, 1440), "1080p": (1920, 10
 SCALERS = ["Lanczos", "Spline", "GPU EWA"]
 ENCODERS = ["NVENC HEVC", "NVENC AV1", "x265 CPU"]
 FPS_OPTS = ["Source", "30", "60"]
+INTERP = ["Motion", "Blend", "Repeat"]            # how new frames are made when the frame rate goes up
 FRAMING = ["Fit", "Pad 16:9", "Crop fill"]
-LOUDNESS = ["Off", "-14", "-16", "-23"]          # LUFS targets (YouTube / web / EBU R128)
+LOUDNESS = ["Off", "Normalize", "-14", "-16", "-23"]   # peak normalise, or LUFS targets (YouTube / web / EBU R128)
+NORMALIZE_PEAK = -1.0                            # dBFS the loudest sample is moved to by "Normalize"
 AUDIO_DENOISE = ["Off", "Light", "Medium", "Strong"]
 SURROUND = ["Stereo", "5.1", "5.1 Hall"]
 _AFFTDN_NR = {"Light": 8, "Medium": 14, "Strong": 22}
@@ -388,6 +390,8 @@ class Settings:
     scaler: str = "Lanczos"
     encoder: str = "NVENC HEVC"
     fps: str = "Source"
+    interp: str = "Motion"       # Motion / Blend / Repeat (frame-rate increase and motion-blur sub-frames)
+    motion_blur: float = 0.0     # 0..1 synthetic shutter (0 = off, 1 = 360 degree shutter)
     hdr: bool = True
     quality: int = 16            # CQ (NVENC) / CRF (x265)
     nv_preset: int = 7           # p1..p7
@@ -396,7 +400,7 @@ class Settings:
     denoise: float = 2.0         # 0..10
     audio_copy: bool = False
     audio_kbps: int = 384
-    audio_norm: str = "Off"        # Off / -14 / -16 / -23 LUFS
+    audio_norm: str = "Off"        # Off / Normalize (peak -1 dBFS) / -14 / -16 / -23 LUFS
     audio_denoise: str = "Off"     # Off / Light / Medium / Strong
     surround: str = "Stereo"       # Stereo / 5.1 / 5.1 Hall
     max_cll: int = 1000
@@ -422,25 +426,40 @@ class Settings:
 PRESETS: dict[str, dict] = {
     "YouTube HDR10 4K  |  Max quality": dict(
         resolution="4K UHD", framing="Pad 16:9", scaler="Lanczos", encoder="NVENC HEVC",
-        fps="Source", hdr=True, quality=16, nv_preset=7, sharpen=0.30, denoise=2.0, audio_copy=False),
+        fps="Source", interp="Motion", motion_blur=0.0, hdr=True, quality=16, nv_preset=7,
+        sharpen=0.30, denoise=2.0, audio_copy=False, audio_norm="Normalize"),
+    "YouTube HDR10 4K  |  60 fps smooth motion": dict(
+        resolution="4K UHD", framing="Pad 16:9", scaler="Lanczos", encoder="NVENC HEVC",
+        fps="60", interp="Motion", motion_blur=0.0, hdr=True, quality=16, nv_preset=7,
+        sharpen=0.30, denoise=2.0, audio_copy=False, audio_norm="Normalize"),
+    "YouTube HDR10 4K  |  Film motion blur": dict(
+        resolution="4K UHD", framing="Pad 16:9", scaler="Lanczos", encoder="NVENC HEVC",
+        fps="Source", interp="Motion", motion_blur=0.5, hdr=True, quality=16, nv_preset=7,
+        sharpen=0.25, denoise=2.0, audio_copy=False, audio_norm="Normalize"),
     "YouTube HDR10 4K  |  GPU EWA scaler": dict(
         resolution="4K UHD", framing="Pad 16:9", scaler="GPU EWA", encoder="NVENC HEVC",
-        fps="Source", hdr=True, quality=16, nv_preset=7, sharpen=0.20, denoise=2.0, audio_copy=False),
+        fps="Source", interp="Motion", motion_blur=0.0, hdr=True, quality=16, nv_preset=7,
+        sharpen=0.20, denoise=2.0, audio_copy=False, audio_norm="Normalize"),
     "YouTube HDR10 4K  |  Fast": dict(
         resolution="4K UHD", framing="Pad 16:9", scaler="Lanczos", encoder="NVENC HEVC",
-        fps="Source", hdr=True, quality=20, nv_preset=4, sharpen=0.25, denoise=0.0, audio_copy=False),
+        fps="Source", interp="Blend", motion_blur=0.0, hdr=True, quality=20, nv_preset=4,
+        sharpen=0.25, denoise=0.0, audio_copy=False, audio_norm="Normalize"),
     "YouTube HDR10 4K  |  AV1": dict(
         resolution="4K UHD", framing="Pad 16:9", scaler="Lanczos", encoder="NVENC AV1",
-        fps="Source", hdr=True, quality=24, nv_preset=7, sharpen=0.30, denoise=2.0, audio_copy=False),
+        fps="Source", interp="Motion", motion_blur=0.0, hdr=True, quality=24, nv_preset=7,
+        sharpen=0.30, denoise=2.0, audio_copy=False, audio_norm="Normalize"),
     "Old / noisy footage rescue": dict(
         resolution="4K UHD", framing="Pad 16:9", scaler="Lanczos", encoder="NVENC HEVC",
-        fps="Source", hdr=True, quality=17, nv_preset=7, sharpen=0.55, denoise=6.0, audio_copy=False),
+        fps="Source", interp="Motion", motion_blur=0.0, hdr=True, quality=17, nv_preset=7,
+        sharpen=0.55, denoise=6.0, audio_copy=False, audio_norm="Normalize"),
     "Archive HDR10  |  x265 CPU": dict(
         resolution="4K UHD", framing="Fit", scaler="Spline", encoder="x265 CPU",
-        fps="Source", hdr=True, quality=16, sharpen=0.25, denoise=1.0, audio_copy=True),
+        fps="Source", interp="Motion", motion_blur=0.0, hdr=True, quality=16,
+        sharpen=0.25, denoise=1.0, audio_copy=True, audio_norm="Off"),
     "4K SDR upscale only": dict(
         resolution="4K UHD", framing="Pad 16:9", scaler="Lanczos", encoder="NVENC HEVC",
-        fps="Source", hdr=False, quality=18, nv_preset=7, sharpen=0.30, denoise=1.0, audio_copy=False),
+        fps="Source", interp="Motion", motion_blur=0.0, hdr=False, quality=18, nv_preset=7,
+        sharpen=0.30, denoise=1.0, audio_copy=False, audio_norm="Normalize"),
 }
 
 
@@ -473,10 +492,76 @@ def output_name(src: str, s: Settings, lut: LutInfo | None) -> str:
     return f"{stem}_{res}_SI4K_SDR.mp4"
 
 
+# Motion-compensated interpolation, tuned for quality: overlapped-block motion compensation,
+# bidirectional motion search, variable-size blocks, and scene-cut detection so cuts are never morphed.
+MCI = "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=epzs:vsbmc=1:scd=fdiff:scd_threshold=10"
+BLUR_OVERSAMPLE = 4          # sub-frames rendered per output frame for motion blur
+
+
+def out_fps(info: MediaInfo, s: Settings) -> float:
+    src = info.fps or 30.0
+    if s.fps == "Source":
+        return src
+    f = float(s.fps)
+    # NTSC sources (23.976 / 29.97 / 59.94) go to 29.97 / 59.94: an exact multiple, no judder
+    if abs(src * 1001 / 1000 - round(src * 1001 / 1000)) < 0.01 and abs(src - round(src)) > 0.01:
+        return f * 1000 / 1001
+    return f
+
+
+def _fr(v: float) -> str:
+    """Frame rate as FFmpeg text, exact for NTSC rates (29.97 -> 30000/1001)."""
+    if abs(v - round(v)) < 0.002:
+        return str(int(round(v)))
+    n = round(v * 1001 / 1000)
+    if abs(v - n * 1000 / 1001) < 0.002:
+        return f"{n * 1000}/1001"
+    return f"{v:.6g}"
+
+
+def blur_weights(amount: float, k: int = BLUR_OVERSAMPLE) -> list[float]:
+    """tmix weights for a shutter centred on each output frame.  `amount` 0..1 maps to an
+    exposure of 1..k sub-frames; the outer pair carry the fractional part."""
+    e = 1.0 + max(0.0, min(1.0, amount)) * (k - 1)
+    inner = int(e) if int(e) % 2 == 1 else int(e) - 1      # odd number of full-weight frames
+    edge = round((e - inner) / 2, 3)
+    w = [1.0] * inner
+    return ([edge] + w + [edge]) if edge > 0.001 else w
+
+
+def motion_applies(info: MediaInfo, s: Settings) -> tuple[bool, bool]:
+    """(blur, interpolate): does motion blur apply, and is the frame rate going up?"""
+    src = info.fps or 30.0
+    blur = s.motion_blur > 0.01
+    up = out_fps(info, s) > src * 1.01 and s.interp != "Repeat"
+    return blur, up
+
+
+def motion_chain(info: MediaInfo, s: Settings) -> list[str]:
+    """Frame-rate conversion and motion blur, run at source resolution (before upscaling)."""
+    src = info.fps or 30.0
+    out = out_fps(info, s)
+    blur, up = motion_applies(info, s)
+    if blur:
+        k = BLUR_OVERSAMPLE
+        sub = out * k
+        w = blur_weights(s.motion_blur, k)
+        if s.interp == "Motion":
+            make = f"minterpolate=fps={_fr(sub)}:{MCI}"
+        else:   # Blend / Repeat: cheaper sub-frames from frame blending
+            make = f"framerate=fps={_fr(sub)}"
+        return [make, f"tmix=frames={len(w)}:weights={' '.join(f'{x:g}' for x in w)}", f"fps={_fr(out)}"]
+    if s.fps == "Source":
+        return []
+    if up:
+        if s.interp == "Motion":
+            return [f"minterpolate=fps={_fr(out)}:{MCI}"]
+        return [f"framerate=fps={_fr(out)}"]
+    return [f"fps={_fr(out)}"]
+
+
 def build_filter(info: MediaInfo, s: Settings, lut_file: str | None) -> str:
     vf = []
-    if s.fps != "Source":
-        vf.append(f"fps={s.fps}")
 
     # Tag the source colour so nothing guesses BT.601 for HD material.
     hd = info.height >= 720 or info.width >= 1280
@@ -492,6 +577,8 @@ def build_filter(info: MediaInfo, s: Settings, lut_file: str | None) -> str:
         sp = round(s.denoise * 0.4, 2)
         tp = round(s.denoise * 1.2, 2)
         vf.append(f"hqdn3d={sp}:{sp * 0.75:.2f}:{tp}:{tp * 0.75:.2f}")
+
+    vf += motion_chain(info, s)       # after denoise: cleaner motion vectors, and cheaper than at 4K
 
     w, h, fw, fh, mode = plan_geometry(info, s)
     swm = {"bt709": "bt709", "bt470bg": "bt601", "smpte170m": "bt601", "bt2020nc": "bt2020"}[src_matrix]
@@ -550,7 +637,17 @@ def _loudnorm_base(s: Settings) -> str:
 
 def audio_filter(info: MediaInfo, s: Settings, measured: dict | None = None) -> str | None:
     af = audio_prechain(info, s)
-    if s.audio_norm != "Off":
+    if s.audio_norm == "Normalize":
+        # peak normalise: one fixed gain, dynamics untouched.  Without a measurement (single pass)
+        # fall back to a gentle limiter at the same ceiling.
+        if measured and "peak" in measured:
+            gain = round(NORMALIZE_PEAK - float(measured["peak"]), 2)
+            if abs(gain) >= 0.05:
+                af.append(f"volume={gain}dB")
+        else:
+            af.append(f"alimiter=limit={10 ** (NORMALIZE_PEAK / 20):.4f}:level=disabled")
+        af.append("aresample=48000")
+    elif s.audio_norm != "Off":
         ln = _loudnorm_base(s)
         if measured:
             ln += (f":measured_I={measured['input_i']}:measured_TP={measured['input_tp']}"
@@ -560,11 +657,27 @@ def audio_filter(info: MediaInfo, s: Settings, measured: dict | None = None) -> 
     return ",".join(af) if af else None
 
 
-def loudness_measure_command(ffmpeg: str, info: MediaInfo, s: Settings) -> list[str]:
-    """Pass 1 of two-pass loudnorm: analyse the processed audio, print JSON."""
-    af = audio_prechain(info, s) + [_loudnorm_base(s) + ":print_format=json"]
-    return [ffmpeg, "-hide_banner", "-nostdin", "-i", info.path, "-map", "0:a:0", "-vn", "-sn", "-dn",
+def _measure_tail(s: Settings) -> str:
+    return "volumedetect" if s.audio_norm == "Normalize" else _loudnorm_base(s) + ":print_format=json"
+
+
+def loudness_measure_command(ffmpeg: str, info: MediaInfo, s: Settings,
+                             span: tuple[float, float] | None = None) -> list[str]:
+    """Pass 1: analyse the processed audio (loudnorm JSON, or volumedetect peak for Normalize)."""
+    af = audio_prechain(info, s) + [_measure_tail(s)]
+    cut = ["-ss", f"{span[0]:.2f}", "-t", f"{span[1]:.2f}"] if span else []
+    return [ffmpeg, "-hide_banner", "-nostdin", *cut, "-i", info.path, "-map", "0:a:0", "-vn", "-sn", "-dn",
             "-af", ",".join(af), "-progress", "pipe:1", "-nostats", "-f", "null", "-"]
+
+
+def parse_measure(s: Settings, stderr_text: str) -> dict | None:
+    """Pass-1 result for the current loudness mode, or None if nothing usable was measured."""
+    if s.audio_norm == "Normalize":
+        m = re.findall(r"max_volume:\s*(-?[\d.]+|-inf) dB", stderr_text)
+        if not m or m[-1] == "-inf" or float(m[-1]) < -70:
+            return None
+        return {"peak": float(m[-1])}
+    return parse_loudnorm(stderr_text)
 
 
 def parse_loudnorm(stderr_text: str) -> dict | None:
@@ -597,8 +710,7 @@ def build_command(ffmpeg: str, info: MediaInfo, s: Settings, dst: str,
     cmd += ["-i", info.path, "-map", "0:v:0", "-map", "0:a:0?" if process_audio else "0:a?", "-sn", "-dn",
             "-map_metadata", "0", "-vf", build_filter(info, s, lut_file if hdr else None)]
 
-    out_fps = info.fps if s.fps == "Source" else float(s.fps)
-    gop = max(1, int(round((out_fps or 30) / 2)))  # YouTube: closed GOP, half the frame rate
+    gop = max(1, int(round(out_fps(info, s) / 2)))  # YouTube: closed GOP, half the frame rate
 
     if s.encoder == "NVENC HEVC":
         cmd += ["-c:v", "hevc_nvenc", "-preset", f"p{s.nv_preset}", "-tune", "hq",
@@ -668,7 +780,25 @@ def preview_command(ffmpeg: str, info: MediaInfo, s: Settings, lut_file: str | N
     the after-image is viewable on a normal monitor."""
     hd = info.height >= 720 or info.width >= 1280
     m = "bt709" if hd else "bt601"
-    vf = [f"scale={width}:-2:flags=lanczos+accurate_rnd:in_color_matrix={m}", "format=gbrp16le"]
+    blur, up = motion_applies(info, s)
+    cut = ["-ss", f"{t:.2f}"]
+    if blur or up:
+        # Motion needs neighbouring frames: decode a short window, scale it down first (fast),
+        # run the same motion chain as the encode, then pick the frame at `t`.  For a frame-rate
+        # increase without blur, pick a newly created in-between frame so the result is visible.
+        pre = min(0.4, t)
+        src, out = info.fps or 30.0, out_fps(info, s)
+        if blur:
+            pick = round(pre * out) / out
+        else:
+            pick = (int(pre * src) + 0.5) / src
+            pick = round(pick * out) / out
+        cut = ["-ss", f"{t - pre:.3f}", "-t", f"{pre + 0.6:.2f}"]
+        vf = [f"scale={width}:-2:flags=lanczos"] + motion_chain(info, s) + [
+            f"trim=start={max(0.0, pick - 0.3 / out):.4f}",
+            f"scale=flags=lanczos+accurate_rnd:in_color_matrix={m}", "format=gbrp16le"]
+    else:
+        vf = [f"scale={width}:-2:flags=lanczos+accurate_rnd:in_color_matrix={m}", "format=gbrp16le"]
     if s.sharpen > 0.01:
         vf.append(f"cas=strength={s.sharpen:.2f}")
     if lut_file:
@@ -677,7 +807,7 @@ def preview_command(ffmpeg: str, info: MediaInfo, s: Settings, lut_file: str | N
                "zscale=t=linear:npl=100", "format=gbrpf32le", "zscale=p=bt709",
                "tonemap=tonemap=mobius:param=0.6:desat=0:peak=6", "zscale=t=bt709"]
     vf.append("format=rgb24")
-    return [ffmpeg, "-hide_banner", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", info.path,
+    return [ffmpeg, "-hide_banner", "-v", "error", "-y", *cut, "-i", info.path,
             "-frames:v", "1", "-vf", ",".join(vf), out_png]
 
 
@@ -728,7 +858,12 @@ def analysis_excerpt(info: MediaInfo, length: float = 20.0) -> tuple[float, floa
     return max(0.0, min(d * 0.3, d - length)), length
 
 
-def analysis_command(ffmpeg: str, info: MediaInfo, s: Settings, mode: str, out_txt: str) -> list[str]:
+def analysis_settings(s: Settings, mode: str) -> Settings:
+    return Settings.from_dict({**s.to_dict(), "surround": mode})
+
+
+def analysis_command(ffmpeg: str, info: MediaInfo, s: Settings, mode: str, out_txt: str,
+                     measured: dict | None = None) -> list[str]:
     """Run the excerpt through one mode's audio chain and log per-channel RMS/peak every 250 ms,
     then EBU R128 loudness.  'Original' is the untouched source; the others include the
     current noise reduction and loudness settings."""
@@ -736,8 +871,7 @@ def analysis_command(ffmpeg: str, info: MediaInfo, s: Settings, mode: str, out_t
     if mode == "Original":
         chain = None
     else:
-        s2 = Settings.from_dict({**s.to_dict(), "surround": mode if mode != "Stereo" else "Stereo"})
-        chain = audio_filter(info, s2, None)
+        chain = audio_filter(info, analysis_settings(s, mode), measured)
     n = int(48000 * ANALYSIS_STEP)
     tail = (f"aresample=48000,asetnsamples=n={n}:p=0,"
             f"astats=metadata=1:reset=1:measure_perchannel=RMS_level+Peak_level:measure_overall=none,"
