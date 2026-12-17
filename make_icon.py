@@ -1,14 +1,11 @@
-"""Render the SI badge to icon.ico (used by build.bat)."""
-import sys, os
-from PySide6.QtWidgets import QApplication
-from PySide6.QtGui import QPixmap, QPainter
-from PySide6.QtCore import Qt, QRectF
+"""Build icon.ico (used by build.bat) from the SI emblem art in icons/.
+
+16-48 px use the simple taskbar art (no streaks or tilt), larger sizes the full emblem."""
+import os
 from PIL import Image
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import app
-a = QApplication(sys.argv)
-pm = QPixmap(256, 256); pm.fill(Qt.GlobalColor.transparent)
-p = QPainter(pm); app.paint_logo(p, QRectF(0, 0, 256, 256)); p.end()
-pm.save("icon_256.png")
-Image.open("icon_256.png").save("icon.ico", sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
-os.remove("icon_256.png"); print("icon.ico written")
+
+here = os.path.dirname(os.path.abspath(__file__))
+sizes = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+ims = [Image.open(os.path.join(here, "icons", f"emblem-{s}.png")).convert("RGBA") for s in sizes]
+ims[-1].save(os.path.join(here, "icon.ico"), format="ICO", sizes=[(s, s) for s in sizes], append_images=ims[:-1])
+print("icon.ico written")
