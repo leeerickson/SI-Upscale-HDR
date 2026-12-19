@@ -28,6 +28,8 @@ VIDEO_EXTS = {
 }
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+IS_MAC = sys.platform == "darwin"
+EXE = ".exe" if sys.platform == "win32" else ""
 
 
 # --------------------------------------------------------------------------
@@ -46,21 +48,29 @@ def bundle_dir() -> str:
 
 
 def find_ffmpeg(preferred: str | None = None) -> tuple[str | None, str | None]:
-    """Return (ffmpeg, ffprobe).  Order: user setting, next to EXE, PATH."""
+    """Return (ffmpeg, ffprobe).  Order: user setting, managed copy (Windows), inside the Mac app,
+    next to EXE, PATH."""
     cands = []
     if preferred:
         cands.append(preferred)
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    cands.append(os.path.join(base, "StreamingIdiot", "SI Upscale HDR", "ffmpeg", "bin", "ffmpeg.exe"))
+    if IS_MAC:
+        # the Mac app carries its own FFmpeg (SI Upscale HDR.app/Contents/Frameworks or Resources)
+        contents = os.path.dirname(os.path.dirname(sys.executable))
+        cands += [os.path.join(bundle_dir(), "ffmpeg"), os.path.join(contents, "Resources", "ffmpeg")]
+        cands += ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]   # PATH is minimal for apps started from Finder
+    else:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        cands.append(os.path.join(base, "StreamingIdiot", "SI Upscale HDR", "ffmpeg", "bin", "ffmpeg.exe"))
     cands += [
-        os.path.join(app_dir(), "ffmpeg.exe"),
-        os.path.join(app_dir(), "bin", "ffmpeg.exe"),
+        os.path.join(app_dir(), "ffmpeg" + EXE),
+        os.path.join(app_dir(), "bin", "ffmpeg" + EXE),
         shutil.which("ffmpeg"),
-        r"C:\ffmpeg\bin\ffmpeg.exe",
     ]
+    if not IS_MAC:
+        cands.append(r"C:\ffmpeg\bin\ffmpeg.exe")
     for c in cands:
         if c and os.path.isfile(c):
-            probe = os.path.join(os.path.dirname(c), "ffprobe.exe")
+            probe = os.path.join(os.path.dirname(c), "ffprobe" + EXE)
             if not os.path.isfile(probe):
                 probe = shutil.which("ffprobe")
             return c, probe
@@ -79,6 +89,7 @@ class Capabilities:
     version: str = "unknown"
     nvenc_hevc: bool = False
     nvenc_av1: bool = False
+    vt_hevc: bool = False        # Apple VideoToolbox HEVC Main10 (Mac hardware encoder)
     x265: bool = False
     libplacebo: bool = False
     gpu_name: str = ""
@@ -109,6 +120,8 @@ def detect_capabilities(ffmpeg: str) -> Capabilities:
             cap.nvenc_hevc = works([], "format=p010le", "hevc_nvenc")
         if "av1_nvenc" in enc:
             cap.nvenc_av1 = works([], "format=p010le", "av1_nvenc")
+        if "hevc_videotoolbox" in enc:
+            cap.vt_hevc = works([], "format=p010le", "hevc_videotoolbox")
         cap.libplacebo = works(
             ["-init_hw_device", "vulkan"],
             "libplacebo=w=1920:h=1080:upscaler=ewa_lanczossharp:format=gbrp16le",
@@ -351,7 +364,8 @@ def find_luts(extra_paths: list[str]) -> list[LutInfo]:
 # --------------------------------------------------------------------------
 RESOLUTIONS = {"4K UHD": (3840, 2160), "1440p": (2560, 1440), "1080p": (1920, 1080), "Source": (0, 0)}
 SCALERS = ["Lanczos", "Spline", "GPU EWA"]
-ENCODERS = ["NVENC HEVC", "NVENC AV1", "x265 CPU"]
+ENCODERS = ["Apple HEVC", "x265 CPU"] if IS_MAC else ["NVENC HEVC", "NVENC AV1", "x265 CPU"]
+DEFAULT_ENCODER = ENCODERS[0]
 FPS_OPTS = ["Source", "30", "60"]
 INTERP = ["Motion", "Blend", "Repeat"]            # how new frames are made when the frame rate goes up
 FRAMING = ["Fit", "Pad 16:9", "Crop fill"]
@@ -388,7 +402,7 @@ class Settings:
     resolution: str = "4K UHD"
     framing: str = "Pad 16:9"
     scaler: str = "Lanczos"
-    encoder: str = "NVENC HEVC"
+    encoder: str = DEFAULT_ENCODER
     fps: str = "Source"
     interp: str = "Motion"       # Motion / Blend / Repeat (frame-rate increase and motion-blur sub-frames)
     motion_blur: float = 0.0     # 0..1 synthetic shutter (0 = off, 1 = 360 degree shutter)
@@ -461,6 +475,19 @@ PRESETS: dict[str, dict] = {
         fps="Source", interp="Motion", motion_blur=0.0, hdr=False, quality=18, nv_preset=7,
         sharpen=0.30, denoise=1.0, audio_copy=False, audio_norm="Normalize"),
 }
+
+
+if IS_MAC:
+    # No NVIDIA on a Mac: the presets use Apple's hardware HEVC encoder instead (AV1 has no Mac encoder here).
+    PRESETS.pop("YouTube HDR10 4K  |  AV1", None)
+    for _p in PRESETS.values():
+        if _p.get("encoder", "").startswith("NVENC"):
+            _p["encoder"] = "Apple HEVC"
+
+
+def vt_quality(cq: int) -> int:
+    """Map the NVENC/x265-style quality number (lower = better, ~14..30) to VideoToolbox -q:v (1..100, higher = better)."""
+    return max(1, min(100, int(round(105 - 2.5 * cq))))
 
 
 def _even(v: float) -> int:
@@ -720,6 +747,21 @@ def build_command(ffmpeg: str, info: MediaInfo, s: Settings, dst: str,
                 "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
                 "-multipass", "fullres", "-g", str(gop), "-forced-idr", "1",
                 "-pix_fmt", "p010le"]
+        if hdr:
+            cmd += ["-bsf:v", "hevc_metadata=colour_primaries=9:transfer_characteristics=16:"
+                              "matrix_coefficients=9:video_full_range_flag=0"]
+        else:
+            cmd += ["-bsf:v", "hevc_metadata=colour_primaries=1:transfer_characteristics=1:"
+                              "matrix_coefficients=1:video_full_range_flag=0"]
+        cmd += ["-tag:v", "hvc1"]
+    elif s.encoder == "Apple HEVC":
+        import platform
+        if platform.machine() == "arm64":   # constant quality (-q:v) needs Apple Silicon
+            rate = ["-q:v", str(vt_quality(s.quality))]
+        else:                                # Intel Macs: average bitrate, scaled from the quality number
+            rate = ["-b:v", f"{max(8, int(round(60 * 0.88 ** (s.quality - 14))))}M"]
+        cmd += ["-c:v", "hevc_videotoolbox", "-profile:v", "main10", *rate,
+                "-allow_sw", "0", "-g", str(gop), "-pix_fmt", "p010le"]
         if hdr:
             cmd += ["-bsf:v", "hevc_metadata=colour_primaries=9:transfer_characteristics=16:"
                               "matrix_coefficients=9:video_full_range_flag=0"]
