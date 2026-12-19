@@ -177,13 +177,18 @@ def check_app(current_version: str, repo: str = APP_REPO) -> dict:
     out["html_url"] = rel.get("html_url") or out["html_url"]
     out["published"] = (rel.get("published_at") or "")[:10]
     assets = rel.get("assets", [])
-    exe = next((a for a in assets if a["name"].lower().endswith(".exe")), None)
+    if sys.platform == "darwin":   # the Mac app: the disk image for this Mac's chip
+        import platform
+        arch = "apple-silicon" if platform.machine() == "arm64" else "intel"
+        exe = next((a for a in assets if a["name"].lower().endswith(f"-mac-{arch}.dmg")), None)
+    else:
+        exe = next((a for a in assets if a["name"].lower().endswith(".exe")), None)
     if exe:
         out["asset_url"] = exe["browser_download_url"]
         out["asset_name"] = exe["name"]
         out["size"] = exe.get("size", 0)
-        sha = next((a for a in assets if a["name"].lower() in (exe["name"].lower() + ".sha256", "checksums.sha256")),
-                   None)
+        sha = (next((a for a in assets if a["name"].lower() == exe["name"].lower() + ".sha256"), None)
+               or next((a for a in assets if a["name"].lower() == "checksums.sha256"), None))
         if sha:
             out["sha_url"] = sha["browser_download_url"]
     out["newer"] = parse_semver(out["latest"]) > parse_semver(current_version)
@@ -195,6 +200,9 @@ def check_ffmpeg(installed_version: str, channel: str = "Stable") -> dict:
     out = {"kind": "ffmpeg", "current": installed_version or "not installed", "channel": channel,
            "newer": False, "error": "", "latest": "", "published": "", "asset_url": "", "asset_name": "",
            "size": 0, "sha_url": "", "html_url": f"https://github.com/{FFMPEG_REPO}/releases/latest", "reason": ""}
+    if sys.platform == "darwin":
+        out["error"] = "FFmpeg is built into the Mac app and updates with it."
+        return out
     try:
         rel = http_json(f"https://api.github.com/repos/{FFMPEG_REPO}/releases/latest")
     except Exception as e:  # noqa: BLE001
@@ -303,7 +311,7 @@ def install_ffmpeg_zip(zip_path: str, target_dir: str | None = None) -> str:
 
 
 def can_self_update() -> bool:
-    if not getattr(sys, "frozen", False):
+    if not getattr(sys, "frozen", False) or sys.platform != "win32":
         return False
     d = os.path.dirname(sys.executable)
     try:
