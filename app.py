@@ -1079,7 +1079,22 @@ class ProbeWorker(QThread):
         self.finished_all.emit()
 
 
+_caffeinate = None
+
+
 def keep_awake(on: bool):
+    global _caffeinate
+    if sys.platform == "darwin":   # keep the Mac awake while the queue runs
+        import subprocess
+        if on and _caffeinate is None:
+            try:
+                _caffeinate = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+            except OSError:
+                pass
+        elif not on and _caffeinate is not None:
+            _caffeinate.terminate()
+            _caffeinate = None
+        return
     if sys.platform != "win32":
         return
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
@@ -1824,10 +1839,12 @@ class UpdateDialog(QWidget):
         pane.new.setText(f"{r['latest']}  ·  released {r['published']}")
         pane.new.setStyleSheet(f"color:{C_LIME.name()}")
         if not r["asset_url"]:
-            pane.notes.appendPlainText("\n(This release has no .exe attached — use the release page.)")
+            pane.notes.appendPlainText("\n(This release has no " + ("Mac download" if E.IS_MAC else ".exe")
+                                       + " attached — use the release page.)")
         elif not U.can_self_update():
             pane.set_idle(True, "Download")
-            pane.notes.appendPlainText("\n(This copy can't replace itself — it will download the new .exe "
+            pane.notes.appendPlainText("\n(It will download the new version and show it in Finder.)" if E.IS_MAC else
+                                       "\n(This copy can't replace itself — it will download the new .exe "
                                        "and show it in Explorer.)")
         else:
             pane.set_idle(True, f"Download & install  ·  {E.fmt_size(r['size'])}")
@@ -1935,8 +1952,12 @@ class UpdateDialog(QWidget):
 
     def app_downloaded(self, path):
         if not U.can_self_update():
-            QProcess.startDetached("explorer", ["/select,", os.path.normpath(path)])
-            self.app_pane.new.setText("Downloaded — replace your copy with the new .exe.")
+            if E.IS_MAC:
+                QProcess.startDetached("open", ["-R", path])
+                self.app_pane.new.setText("Downloaded — open it and drag the new app to Applications.")
+            else:
+                QProcess.startDetached("explorer", ["/select,", os.path.normpath(path)])
+                self.app_pane.new.setText("Downloaded — replace your copy with the new .exe.")
             self.app_pane.set_idle(False)
             return
         if self.main.is_running():
@@ -2598,6 +2619,7 @@ class Main(QWidget):
         self.seg_enc = Segmented(E.ENCODERS, tips={
             "NVENC HEVC": "NVIDIA HEVC Main10, p7 + multipass + lookahead + AQ. Fast and excellent.",
             "NVENC AV1": "NVIDIA AV1 10-bit (RTX 40/50). Smaller files at the same quality.",
+            "Apple HEVC": "Apple's hardware HEVC Main10 encoder (VideoToolbox). Fast, with HDR10 colour flags.",
             "x265 CPU": "libx265 Main10 with full HDR10 mastering-display metadata. Slowest, archival."})
         self.seg_fps = Segmented(E.FPS_OPTS, tips={
             "Source": "Keep the original frame rate.",
@@ -2846,8 +2868,8 @@ class Main(QWidget):
         for k, v in E.PRESETS[name].items():
             setattr(self.s, k, v)
         # fall back if the preset asks for something this machine can't do
-        if self.s.encoder in self.seg_enc.disabled:
-            self.s.encoder = "x265 CPU"
+        if self.s.encoder in self.seg_enc.disabled or self.s.encoder not in E.ENCODERS:
+            self.s.encoder = next((e for e in E.ENCODERS if e not in self.seg_enc.disabled), "x265 CPU")
         if self.s.scaler in self.seg_scaler.disabled:
             self.s.scaler = "Lanczos"
         self.apply_settings_to_ui()
@@ -2857,7 +2879,7 @@ class Main(QWidget):
     def refresh_dependent(self):
         s = self.s
         x265 = s.encoder == "x265 CPU"
-        self.k_preset.setEnabled(not x265)
+        self.k_preset.setEnabled(s.encoder.startswith("NVENC"))
         self.seg_x265.setEnabled(x265)
         self.k_cll.setEnabled(x265 and s.hdr)
         self.k_fall.setEnabled(x265 and s.hdr)
@@ -2927,12 +2949,14 @@ class Main(QWidget):
             dis.append("NVENC HEVC")
         if not cap.nvenc_av1:
             dis.append("NVENC AV1")
+        if not cap.vt_hevc:
+            dis.append("Apple HEVC")
         if not cap.x265:
             dis.append("x265 CPU")
         self.seg_enc.set_disabled(dis)
         self.seg_scaler.set_disabled([] if cap.libplacebo else ["GPU EWA"])
         changed = False
-        if self.s.encoder in dis:
+        if self.s.encoder in dis or self.s.encoder not in E.ENCODERS:
             self.s.encoder = next((e for e in E.ENCODERS if e not in dis), "x265 CPU")
             changed = True
         if self.s.scaler == "GPU EWA" and not cap.libplacebo:
@@ -2941,8 +2965,10 @@ class Main(QWidget):
         if changed:
             self.apply_settings_to_ui()
         ok = lambda b: "✓" if b else "✗"
+        hw = (f"Apple HEVC {ok(cap.vt_hevc)}" if E.IS_MAC
+              else f"NVENC HEVC {ok(cap.nvenc_hevc)}   AV1 {ok(cap.nvenc_av1)}")
         self.caps_line.setText(
-            f"FFmpeg {cap.version[:24]}   ·   NVENC HEVC {ok(cap.nvenc_hevc)}   AV1 {ok(cap.nvenc_av1)}   ·   "
+            f"FFmpeg {cap.version[:24]}   ·   {hw}   ·   "
             f"x265 {ok(cap.x265)}   ·   GPU EWA scaler {ok(cap.libplacebo)}"
             + (f"   ·   {cap.gpu_name}" if cap.gpu_name else ""))
         self.caps_line.setToolTip(self.ffmpeg or "")
@@ -2953,7 +2979,10 @@ class Main(QWidget):
             QTimer.singleShot(1500, self.auto_check)
 
     def locate_ffmpeg(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Locate ffmpeg.exe", "", "ffmpeg.exe (ffmpeg.exe);;All (*.*)")
+        if E.IS_MAC:
+            path, _ = QFileDialog.getOpenFileName(self, "Locate ffmpeg", "", "All files (*)")
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, "Locate ffmpeg.exe", "", "ffmpeg.exe (ffmpeg.exe);;All (*.*)")
         if not path:
             return
         self.ffmpeg, self.ffprobe = E.find_ffmpeg(path)
@@ -3377,7 +3406,7 @@ class Main(QWidget):
 
     def start_queue(self):
         if not self.ffmpeg:
-            QMessageBox.warning(self, APP_NAME, "FFmpeg wasn't found. Click “FFmpeg…” and point to ffmpeg.exe.")
+            QMessageBox.warning(self, APP_NAME, "FFmpeg wasn't found. Click “FFmpeg…” and point to " + ("ffmpeg." if E.IS_MAC else "ffmpeg.exe."))
             return
         rows = [r for r in self.checked_rows() if self.infos[r].width and not self.infos[r].error]
         if not rows:
@@ -3818,8 +3847,9 @@ def main():
         app.processEvents()   # deliver on_caps
         if w.cap_worker.isFinished():
             c = w.caps
-            splash.step("caps", 96, state="ok" if (c.nvenc_hevc or c.x265) else "warn",
-                        note=c.gpu_name or ("NVENC ready" if c.nvenc_hevc else "CPU only"))
+            splash.step("caps", 96, state="ok" if (c.nvenc_hevc or c.vt_hevc or c.x265) else "warn",
+                        note=c.gpu_name or ("NVENC ready" if c.nvenc_hevc else
+                                            "Apple HEVC ready" if c.vt_hevc else "CPU only"))
         else:
             splash.step("caps", 96, state="warn", note="still running")
     splash.finish()
