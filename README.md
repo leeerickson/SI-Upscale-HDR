@@ -3,6 +3,10 @@
 Batch-upscale a folder of SDR video to 4K and convert it to HDR10 for YouTube, with a choice of LUT looks.
 `dist\SI Upscale HDR.exe` is a single file you can copy anywhere.
 
+**Mac:** download `SI-Upscale-HDR-<version>-mac-Apple-Silicon.dmg` (M1 and newer) or `...-mac-Intel.dmg` from Releases,
+open it and drag the app to Applications. FFmpeg is inside the app. On a Mac the encoders are **Apple HEVC**
+(the Mac's hardware HEVC Main10 encoder, with HDR10 colour flags) and **x265 CPU**; NVENC and AV1 are Windows/NVIDIA only.
+
 ## Needs
 - FFmpeg 9.x recommended (with ffprobe). The Updates window installs FFmpeg 9.1 for you. Found automatically from PATH or next to the EXE, or point to it with **FFmpeg…**.
 - NVIDIA GPU for NVENC HEVC/AV1 (x265 CPU works without one). **GPU EWA** needs Vulkan (any recent NVIDIA/AMD driver).
@@ -74,3 +78,9 @@ It's included unaltered, with its header intact as NBCUniversal asks. The other 
 
 ## Rebuild
 `build.bat` (needs `pip install pyside6 pyinstaller pillow`).
+
+The Mac app is built by the `mac` job in `.github/workflows/build.yml` (Apple Silicon and Intel), with Martin Riedl's
+static macOS FFmpeg inside. `tools/encode_smoke.py` runs the app's real encode commands against that FFmpeg first.
+With the `MAC_CERT_P12_BASE64`, `MAC_CERT_PASSWORD`, `APPLE_ID`, `APPLE_APP_PASSWORD` and `APPLE_TEAM_ID` secrets
+(the same ones StreamScope uses) the app and disk image are signed with the Developer ID certificate and notarized;
+without them they're ad-hoc signed and macOS asks once before opening (right-click > Open).

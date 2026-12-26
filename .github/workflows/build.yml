@@ -125,3 +125,132 @@ jobs:
           path: |
             dist/SI-Upscale-HDR.exe
             dist/checksums.sha256
+
+  # macOS: "SI Upscale HDR.app" for Apple Silicon and Intel, with FFmpeg + ffprobe inside, as a .dmg and a .zip.
+  # Encodes with Apple's hardware HEVC encoder (VideoToolbox) or x265. Signed with the Developer ID certificate
+  # and notarized by Apple when these secrets exist (the same five StreamScope uses); otherwise ad-hoc signed:
+  #   MAC_CERT_P12_BASE64, MAC_CERT_PASSWORD, APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID
+  mac:
+    name: macOS (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, arch: arm64, label: Apple-Silicon }
+          - { runner: macos-15-intel, arch: amd64, label: Intel }
+    env:
+      HAS_MAC_CERT: ${{ secrets.MAC_CERT_P12_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download FFmpeg and ffprobe for macOS (Martin Riedl's static builds)
+        run: |
+          set -e
+          mkdir -p vendor
+          for t in ffmpeg ffprobe; do
+            curl -sSfL --retry 3 -o $t.zip "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${{ matrix.arch }}/release/$t.zip"
+            unzip -o -q $t.zip -d vendor
+            chmod +x vendor/$t; xattr -c vendor/$t || true
+          done
+          vendor/ffmpeg -hide_banner -version | head -1
+          for f in lut3d cas hqdn3d minterpolate; do
+            vendor/ffmpeg -hide_banner -filters | grep -qw $f || { echo "FFmpeg build has no $f filter"; exit 1; }
+          done
+          vendor/ffmpeg -hide_banner -encoders | grep -qw libx265 || { echo "FFmpeg build has no libx265"; exit 1; }
+          vendor/ffmpeg -hide_banner -encoders | grep -qw hevc_videotoolbox || { echo "FFmpeg build has no hevc_videotoolbox"; exit 1; }
+          { echo "FFmpeg static build for macOS by Martin Riedl (https://ffmpeg.martin-riedl.de), source: https://ffmpeg.org"; echo; vendor/ffmpeg -hide_banner -L; } > vendor/FFMPEG-LICENSE.txt
+
+      - name: Encode check (the app's own commands, bundled FFmpeg)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyside6 pyinstaller pillow
+          python tools/encode_smoke.py vendor/ffmpeg vendor/ffprobe smoke
+
+      - name: Import the Developer ID certificate into a temporary keychain
+        if: ${{ env.HAS_MAC_CERT == 'true' }}
+        env:
+          P12_B64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          P12_PASS: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/signing.keychain-db"; KCPASS=$(uuidgen)
+          echo "$P12_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KCPASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          ID=$(security find-identity -v -p codesigning "$KC" | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
+          [ -n "$ID" ] || { echo "No 'Developer ID Application' identity in the .p12"; exit 1; }
+          echo "MAC_SIGN_IDENTITY=$ID" >> "$GITHUB_ENV"
+
+      - name: Build SI Upscale HDR.app
+        run: |
+          set -e
+          VERSION=$(sed -n 's/^VERSION *= *"v\{0,1\}\([^"]*\)"/\1/p' app.py)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          python -m PyInstaller --noconfirm --clean --windowed \
+            --name "SI Upscale HDR" --icon icon.ico \
+            --osx-bundle-identifier com.streamingidiot.siupscalehdr \
+            --add-data "luts:luts" \
+            --add-binary "vendor/ffmpeg:." --add-binary "vendor/ffprobe:." \
+            --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets \
+            --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --exclude-module PySide6.Qt3DCore \
+            --exclude-module PySide6.QtMultimedia --exclude-module PySide6.QtCharts --exclude-module PySide6.QtPdf \
+            --exclude-module PySide6.QtNetwork --exclude-module PySide6.QtOpenGL --exclude-module tkinter \
+            --exclude-module numpy \
+            app.py
+          APP="dist/SI Upscale HDR.app"
+          PL="$APP/Contents/Info.plist"
+          plutil -replace CFBundleShortVersionString -string "$VERSION" "$PL"
+          plutil -replace CFBundleVersion -string "$VERSION" "$PL"
+          plutil -replace LSMinimumSystemVersion -string "11.0" "$PL"
+          plutil -replace NSHighResolutionCapable -bool true "$PL"
+          cp vendor/FFMPEG-LICENSE.txt "$APP/Contents/Resources/"
+
+      - name: Smoke test (start the app for 20 s)
+        run: |
+          APP="dist/SI Upscale HDR.app"
+          "$APP/Contents/MacOS/SI Upscale HDR" & PID=$!
+          sleep 20
+          if kill -0 $PID 2>/dev/null; then echo "still running after 20 s"; kill $PID; else echo "EXITED EARLY"; exit 1; fi
+          ls "$APP/Contents/Frameworks/ffmpeg" "$APP/Contents/Frameworks/ffprobe" "$APP/Contents/Frameworks/luts" >/dev/null
+
+      - name: Sign, notarize and package (.dmg and .zip)
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          B="out-mac/SI-Upscale-HDR-$VERSION-mac-${{ matrix.label }}"
+          packaging/mac/mac-package.sh "dist/SI Upscale HDR.app" packaging/mac/entitlements.plist "$B"
+          for f in "$B.dmg" "$B.zip"; do shasum -a 256 "$f" | cut -d' ' -f1 > "$f.sha256"; done
+          ls -la out-mac
+
+      - name: Remove the temporary keychain
+        if: ${{ always() && env.HAS_MAC_CERT == 'true' }}
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+      - name: Attach to the release (version tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # the Windows job creates the release; wait for it if it isn't there yet
+          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break; sleep 20; done
+          gh release upload "$GITHUB_REF_NAME" out-mac/*.dmg out-mac/*.zip out-mac/*.sha256 --clobber
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: SI-Upscale-HDR-mac-${{ matrix.label }}
+          retention-days: 7
+          path: |
+            out-mac/*.dmg
+            out-mac/*.zip
+            out-mac/*.sha256
