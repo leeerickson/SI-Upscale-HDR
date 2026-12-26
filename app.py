@@ -17,7 +17,7 @@ from collections import deque
 
 from PySide6.QtCore import (Qt, QRectF, QPointF, QSize, QTimer, QThread, Signal, QSettings,
                             QProcess, QUrl, QRect, QEventLoop)
-from PySide6.QtGui import (QPainter, QColor, QLinearGradient, QRadialGradient, QPen, QBrush,
+from PySide6.QtGui import (QFontDatabase, QPainter, QColor, QLinearGradient, QRadialGradient, QPen, QBrush,
                            QFont, QFontMetrics, QFontMetricsF, QPainterPath, QPixmap, QImage, QIcon,
                            QDesktopServices, QConicalGradient, QAction, QGuiApplication)
 from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout,
@@ -32,7 +32,7 @@ import updater as U
 from silicense import LicenseManager
 from silicense_qt import LicenseDialog, enforce
 
-APP_NAME = "SI Upscale HDR"
+APP_NAME = "SI Upscaler"   # shown name; exe, settings and licence ids stay "SI Upscale HDR"
 VERSION = "v1.4"
 
 # --------------------------------------------------------------------------
@@ -66,6 +66,7 @@ C_PINK = QColor("#ee6cc8")
 C_GREEN = QColor("#6ee08a")
 C_LIME = QColor("#b5ea4f")
 C_ORANGE = QColor("#ff9a4a")
+C_TOOL_A, C_TOOL_B = "#a46bff", "#5b5cff"   # SI Upscaler's pair in the Broadcast Tools icon family
 C_RED = QColor("#ff5d6c")
 C_GOLD = QColor("#ffd257")
 
@@ -88,65 +89,49 @@ def rgba(c: QColor, a: int) -> QColor:
     return c
 
 
+def _res(*parts) -> str:
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, *parts)
+
+
+_EMBLEM_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+_emblems: dict = {}
+
+
+def _emblem(size: int) -> QPixmap:
+    """SI emblem art (Broadcast Tools icon family): 16-48 px simple taskbar art, larger the full emblem."""
+    best = next((s for s in _EMBLEM_SIZES if s >= size), 256)
+    if best not in _emblems:
+        _emblems[best] = QPixmap(_res("icons", f"emblem-{best}.png"))
+    return _emblems[best]
+
+
 def paint_logo(p: QPainter, r: QRectF):
-    """SI-style app badge: speed lines + gradient tile + 4K/HDR glyph."""
+    """The SI emblem: tilted violet-to-indigo tile, speed streaks, frame-and-arrow upscale glyph."""
+    s = min(r.width(), r.height())
+    target = QRectF(r.center().x() - s / 2, r.center().y() - s / 2, s, s)
+    pm = _emblem(max(64, int(s * 2)))
     p.save()
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    s = r.width()
-    # speed lines
-    p.setPen(QPen(rgba(C_CYAN, 170), max(1.5, s * 0.05), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    for i, (x0, y) in enumerate(((0.00, 0.30), (0.06, 0.46), (0.02, 0.62))):
-        p.drawLine(QPointF(r.x() + s * x0, r.y() + s * y), QPointF(r.x() + s * 0.26, r.y() + s * y))
-    tile = QRectF(r.x() + s * 0.20, r.y() + s * 0.08, s * 0.78, s * 0.78)
-    p.translate(tile.center())
-    p.rotate(-6)
-    p.translate(-tile.center())
-    g = QLinearGradient(tile.topLeft(), tile.bottomRight())
-    g.setColorAt(0, QColor("#5ee3ff"))
-    g.setColorAt(0.55, QColor("#5b7cff"))
-    g.setColorAt(1, QColor("#9a5cff"))
-    glow = QRadialGradient(tile.center(), s * 0.6)
-    glow.setColorAt(0, rgba(C_BLUE, 90))
-    glow.setColorAt(1, rgba(C_BLUE, 0))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(glow)
-    p.drawEllipse(tile.center(), s * 0.6, s * 0.6)
-    p.setBrush(g)
-    p.drawRoundedRect(tile, s * 0.2, s * 0.2)
-    hl = QLinearGradient(tile.topLeft(), tile.center())
-    hl.setColorAt(0, QColor(255, 255, 255, 90))
-    hl.setColorAt(1, QColor(255, 255, 255, 0))
-    p.setBrush(hl)
-    p.drawRoundedRect(tile, s * 0.2, s * 0.2)
-    # glyph: up-arrow + sun rays (upscale + HDR)
-    c = tile.center()
-    pen = QPen(QColor("white"), max(1.6, s * 0.075), Qt.PenStyle.SolidLine,
-               Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-    p.setPen(pen)
-    a = s * 0.17
-    path = QPainterPath()
-    path.moveTo(c.x() - a, c.y() + a * 0.2)
-    path.lineTo(c.x(), c.y() - a * 0.95)
-    path.lineTo(c.x() + a, c.y() + a * 0.2)
-    p.drawPath(path)
-    p.drawLine(QPointF(c.x(), c.y() - a * 0.8), QPointF(c.x(), c.y() + a * 1.15))
-    pen.setWidthF(max(1.2, s * 0.045))
-    p.setPen(pen)
-    for dx in (-1.55, 1.55):
-        p.drawLine(QPointF(c.x() + a * dx, c.y() + a * 0.95), QPointF(c.x() + a * dx * 0.8, c.y() + a * 0.95))
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    p.drawPixmap(target, pm, QRectF(pm.rect()))
     p.restore()
 
 
 def make_icon() -> QIcon:
     icon = QIcon()
-    for sz in (16, 24, 32, 48, 64, 128, 256):
-        pm = QPixmap(sz, sz)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        paint_logo(p, QRectF(0, 0, sz, sz))
-        p.end()
-        icon.addPixmap(pm)
+    for sz in _EMBLEM_SIZES:
+        icon.addPixmap(_emblem(sz))
     return icon
+
+
+def load_brand_font() -> str | None:
+    """Bai Jamjuree SemiBold: the SI wordmark face shared by every Broadcast Tools app."""
+    fid = QFontDatabase.addApplicationFont(_res("fonts", "BaiJamjuree-SemiBold.ttf"))
+    fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+    return fams[0] if fams else None
+
+
+BRAND_FONT = None
 
 
 # --------------------------------------------------------------------------
@@ -400,7 +385,7 @@ class Segmented(QWidget):
 class Pill(QPushButton):
     STYLES = {
         "cyan": ("#72e6fb", "#2fb4e6", "#0c1a30"),
-        "lime": ("#c9f25e", "#86d33a", "#132209"),
+        "action": ("#f6b49a", "#f2c46a", "#14183c"),   # the shared peach-to-gold action pill
         "purple": ("#8d7bff", "#6a55e6", "#ffffff"),
         "ghost": ("#34336a", "#2a2958", "#dcdcf5"),
         "red": ("#ff7d8a", "#e0485a", "#2a0710"),
@@ -1696,7 +1681,7 @@ class UpdatePane(Card):
         btns = QHBoxLayout()
         self.skip_btn = Pill("Skip this version", "ghost", h=34, size=9)
         self.skip_btn.clicked.connect(self.skip)
-        self.go_btn = Pill("Download & install", "lime", h=38, size=10)
+        self.go_btn = Pill("Download & install", "action", h=38, size=10)
         self.go_btn.clicked.connect(self.install)
         btns.addWidget(self.skip_btn)
         btns.addStretch(1)
@@ -1709,7 +1694,7 @@ class UpdatePane(Card):
         self.go_btn.setMinimumWidth(QFontMetrics(self.go_btn._f).horizontalAdvance(label) + 40)
         self.go_btn.setEnabled(can_install)
         self.skip_btn.setEnabled(can_install)
-        self.go_btn.set_style("lime")
+        self.go_btn.set_style("action")
 
 
 class UpdateDialog(QWidget):
@@ -2310,20 +2295,21 @@ class Main(QWidget):
         def paint_title(e, w=title):
             p = QPainter(w)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            f1 = font(20, QFont.Weight.Black, 1.0)
+            f1 = font(20, QFont.Weight.DemiBold, 1.2)
+            if BRAND_FONT:
+                f1.setFamily(BRAND_FONT)
             p.setFont(f1)
             fm = QFontMetrics(f1)
             p.setPen(QColor("white"))
             base = 34
-            p.drawText(QPointF(0, base), "UPSCALE")
-            x = fm.horizontalAdvance("UPSCALE ") + 2
-            wh = fm.horizontalAdvance("HDR")
+            p.drawText(QPointF(0, base), "SI")
+            x = fm.horizontalAdvance("SI ") + 2
+            wh = fm.horizontalAdvance("UPSCALER")
             g = QLinearGradient(x, 0, x + wh, 0)
-            g.setColorAt(0, QColor("#4fd6f2"))
-            g.setColorAt(0.5, QColor("#9a7bff"))
-            g.setColorAt(1, QColor("#ee6cc8"))
+            g.setColorAt(0, QColor(C_TOOL_A))
+            g.setColorAt(1, QColor(C_TOOL_B))
             path = QPainterPath()
-            path.addText(QPointF(x, base), f1, "HDR")
+            path.addText(QPointF(x, base), f1, "UPSCALER")
             p.fillPath(path, g)
             p.setPen(C_MUTED)
             p.setFont(font(8, QFont.Weight.DemiBold))
@@ -2343,7 +2329,7 @@ class Main(QWidget):
         self.preset_combo.activated.connect(self.on_preset)
         hdr.addWidget(self.preset_combo)
         hdr.addSpacing(6)
-        self.start_btn = Pill("START QUEUE", "lime", h=44, spacing=3.0, size=11.5)
+        self.start_btn = Pill("START QUEUE", "action", h=44, spacing=3.0, size=11.5)
         self.start_btn.setMinimumWidth(220)
         self.start_btn.clicked.connect(self.toggle_queue)
         hdr.addWidget(self.start_btn)
@@ -3634,7 +3620,7 @@ class Main(QWidget):
         self.proc = None
         self.running = False
         self.start_btn.setText("START QUEUE")
-        self.start_btn.set_style("lime")
+        self.start_btn.set_style("action")
         self.skip_btn.setEnabled(False)
         for w in (self.seg_res, self.seg_frame, self.seg_scaler, self.seg_enc, self.seg_fps, self.hdr_t,
                   self.seg_interp, self.k_blur, self.lut_combo, self.preset_combo, self.recursive_t):
@@ -3693,7 +3679,7 @@ class Main(QWidget):
         pend = self._pending(*self.upd_results)
         if pend:
             self.upd_btn.setText(f"Updates  ·  {len(pend)}")
-            self.upd_btn.set_style("lime")
+            self.upd_btn.set_style("action")
             self.upd_btn.setToolTip("New: " + " and ".join(
                 {"app": f"{APP_NAME} {self.upd_results[0]['latest'] if self.upd_results[0] else ''}",
                  "ffmpeg": "FFmpeg build"}[k] for k in pend))
@@ -3721,7 +3707,7 @@ class Main(QWidget):
             self.reg_btn.set_style("ghost")
         else:
             self.reg_btn.setText(f"Trial · {st.days_left} day{'s' if st.days_left != 1 else ''}  —  Register")
-            self.reg_btn.set_style("lime")
+            self.reg_btn.set_style("action")
         self.reg_btn.setToolTip(st.message)
 
     def open_register(self):
@@ -3808,6 +3794,8 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("StreamingIdiot")
     app.setStyle("Fusion")
+    global BRAND_FONT
+    BRAND_FONT = load_brand_font()
     app.setStyleSheet(f"QToolTip{{background:#1f1e42;color:{C_TEXT.name()};border:1px solid {C_EDGE.name()};"
                       f"padding:6px;font: 9pt '{FONT}'}}"
                       f"QMessageBox{{background:#24234d}} QMessageBox QLabel{{color:{C_TEXT.name()}}}"
@@ -3819,8 +3807,8 @@ def main():
                       f"LicenseDialog QPushButton, RequestDialog QPushButton{{background:#34336a;color:#dcdcf5;"
                       f"border:1px solid {C_EDGE.name()};border-radius:6px;padding:6px 14px;font: 600 9pt '{FONT}'}}"
                       f"LicenseDialog QPushButton:hover, RequestDialog QPushButton:hover{{background:#403f7c}}"
-                      f"LicenseDialog QPushButton:default, RequestDialog QPushButton:default{{background:#86d33a;"
-                      f"color:#132209;border-color:#c9f25e}}")
+                      f"LicenseDialog QPushButton:default, RequestDialog QPushButton:default{{background:#f4c66e;"
+                      f"color:#14183c;border-color:#f6a58a}}")
     splash = Splash()
     splash.show()
     splash.step("settings", 4)

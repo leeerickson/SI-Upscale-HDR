@@ -4,7 +4,7 @@ cd /d "%~dp0"
 python make_icon.py || goto :err
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name "SI Upscale HDR" --icon icon.ico ^
-  --add-data "luts;luts" ^
+  --add-data "luts;luts" --add-data "icons;icons" --add-data "fonts;fonts" ^
   --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets ^
   --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --exclude-module PySide6.Qt3DCore ^
   --exclude-module PySide6.QtMultimedia --exclude-module PySide6.QtCharts --exclude-module PySide6.QtPdf ^

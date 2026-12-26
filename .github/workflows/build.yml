@@ -46,7 +46,7 @@ jobs:
       - name: Build
         shell: cmd
         env:
-          QT_QPA_PLATFORM: offscreen   # make_icon.py draws the icon with Qt; no screen on the runner
+          QT_QPA_PLATFORM: offscreen   # Qt needs no screen on the runner
         run: |
           python -m pip install --upgrade pip
           python -m pip install pyside6 pyinstaller pillow
@@ -115,7 +115,7 @@ jobs:
           # a release drafted on github.com already exists: attach the files and keep its notes
           gh release view $env:GITHUB_REF_NAME *> $null
           if ($LASTEXITCODE -eq 0) { gh release upload $env:GITHUB_REF_NAME "dist\$env:EXE" dist\checksums.sha256 --clobber }
-          else { gh release create $env:GITHUB_REF_NAME "dist\$env:EXE" dist\checksums.sha256 --title "SI Upscale HDR $($env:GITHUB_REF_NAME)" --generate-notes }
+          else { gh release create $env:GITHUB_REF_NAME "dist\$env:EXE" dist\checksums.sha256 --title "SI Upscaler $($env:GITHUB_REF_NAME)" --generate-notes }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v5
@@ -208,6 +208,8 @@ jobs:
             app.py
           APP="dist/SI Upscale HDR.app"
           PL="$APP/Contents/Info.plist"
+          plutil -replace CFBundleName -string "SI Upscaler" "$PL"
+          plutil -replace CFBundleDisplayName -string "SI Upscaler" "$PL"
           plutil -replace CFBundleShortVersionString -string "$VERSION" "$PL"
           plutil -replace CFBundleVersion -string "$VERSION" "$PL"
           plutil -replace LSMinimumSystemVersion -string "11.0" "$PL"
